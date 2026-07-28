@@ -2,21 +2,16 @@ import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
 import { refineRouter } from './routes/refine.js';
+import { speechRouter } from './routes/speech.js';
 import { transcribeRouter } from './routes/transcribe.js';
 import { shutdownWorker } from './lib/transcribe.js';
 
 dotenv.config();
 
-function requireEnv(): void {
-  if (!process.env.ANTHROPIC_API_KEY) {
-    console.error('Missing ANTHROPIC_API_KEY. Copy .env.example to .env and fill it in.');
-    process.exit(1);
-  }
-}
-requireEnv();
-
 const app = express();
 const port = parseInt(process.env.PORT || '3001', 10);
+const host = process.env.HOST || '127.0.0.1';
+const isLoopbackHost = new Set(['127.0.0.1', '::1', 'localhost']).has(host);
 
 const allowedOrigins = new Set(
   (process.env.ALLOWED_ORIGINS || 'http://localhost:5173,http://127.0.0.1:5173')
@@ -41,6 +36,11 @@ app.use(
     },
   })
 );
+
+// Readiness does not require either application or provider credentials.
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true });
+});
 
 app.use(express.json({ limit: '10mb' }));
 
@@ -72,10 +72,17 @@ app.use('/api', (req, res, next) => {
   next();
 });
 
-// Simple shared-secret auth: if COMPROSODY_API_KEY is set, all /api routes
-// require it as a Bearer token. Skipped in development for localhost convenience.
+// Functional routes require a shared secret whenever the server is reachable
+// beyond loopback. The ElevenLabs credential itself never leaves this process.
 const serverApiKey = process.env.COMPROSODY_API_KEY;
-if (serverApiKey && process.env.NODE_ENV !== 'development') {
+if (!isLoopbackHost && !serverApiKey) {
+  console.error(
+    'COMPROSODY_API_KEY is required when HOST is not a loopback address.',
+  );
+  process.exit(1);
+}
+
+if (serverApiKey && (process.env.NODE_ENV !== 'development' || !isLoopbackHost)) {
   app.use('/api', (req, res, next) => {
     const auth = req.get('authorization');
     if (auth === `Bearer ${serverApiKey}`) return next();
@@ -84,14 +91,11 @@ if (serverApiKey && process.env.NODE_ENV !== 'development') {
 }
 
 app.use('/api', refineRouter);
+app.use('/api', speechRouter);
 app.use('/api', transcribeRouter);
 
-app.get('/api/health', (_req, res) => {
-  res.json({ ok: true });
-});
-
-const server = app.listen(port, () => {
-  console.log(`comprosody server listening on port ${port}`);
+const server = app.listen(port, host, () => {
+  console.log(`comprosody server listening at http://${host}:${port}`);
 });
 
 function shutdown() {
