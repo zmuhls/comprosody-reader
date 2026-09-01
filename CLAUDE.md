@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-Comprosody — oral dictation to refined prose. Records speech, transcribes via faster-whisper with word-level timestamps, computes prosody metrics (pace, energy, fluency, lexical density), then refines the transcript through Claude with genre-aware, prosody-informed system prompts.
+Comprosody — oral dictation to refined prose. Records speech, transcribes via local faster-whisper or optional ElevenLabs Scribe with word-level timestamps, computes prosody metrics (pace, energy, fluency, lexical density), then refines the transcript through Claude with genre-aware, prosody-informed system prompts.
 
 ## Commands
 
@@ -14,29 +14,30 @@ npm run server       # Express backend with tsx --watch (port 3001)
 npm run build        # tsc -b && vite build
 npm run lint         # eslint
 npm test             # vitest run (all tests)
+npm run test:server  # server/provider tests only
 npm run test:watch   # vitest in watch mode
 npm run diagnostic   # prosody pipeline diagnostic script
 ```
 
 Run a single test file: `npx vitest run src/lib/comprosody.test.ts`
 
-Both `dev` and `server` must run simultaneously. The Vite dev server proxies `/api/*` to `localhost:3001`.
+Both `dev` and `server` must run simultaneously. The Vite dev server proxies `/api/*` to `127.0.0.1:3001`.
 
-The server requires `ANTHROPIC_API_KEY` in a `.env` file (see `.env.example`). Whisper transcription requires `pip install faster-whisper`.
+Local transcription does not require a cloud key and needs `pip install faster-whisper`. `ANTHROPIC_API_KEY` is required only for refinement routes. ElevenLabs transcription requires `ELEVENLABS_API_KEY`; select it with `TRANSCRIPTION_PROVIDER=elevenlabs` or per request with `POST /api/transcribe?provider=elevenlabs`.
 
 ## Architecture
 
 ### Two-process model
-- **Frontend** (React 19 + Vite + Tailwind 4): SPA with recording UI, prosody display, split-pane editor
-- **Backend** (Express + tsx): proxies Claude API calls (no API key in browser), runs faster-whisper transcription via Python subprocess
+- **Frontend** (React 19 + Vite + Tailwind 4): SPA with a directory tree, Tiptap/Markdown editor, collapsed recording/refinement dock, and local voice profile
+- **Backend** (Express + tsx): proxies Claude API calls (no API keys in browser), dispatches transcription to local faster-whisper or ElevenLabs Scribe
 
 ### Data flow
 ```
-Record → [MediaRecorder + AudioAnalyser + Web Speech API (interim)]
+Record → [MediaRecorder + AudioAnalyser]
   → Stop → audio blob POST /api/transcribe
-  → faster-whisper returns {transcript, words: [{word, start, end}]}
+  → selected provider returns {transcript, words: [{word, start, end}]}
   → User clicks Refine → buildSystemPrompt(genre, prosody, voiceConfig)
-  → POST /api/refine (SSE streaming) → Claude Opus 4.6 with adaptive thinking
+  → POST /api/refine (SSE streaming) → configured Anthropic model
   → Streamed refined text displayed in editor
 ```
 
@@ -50,10 +51,11 @@ Two React contexts (useReducer, no external state library):
 - `src/lib/prompts.ts` — builds genre/scale/prosody/voiceConfig-aware system prompts for Claude
 - `src/lib/claude.ts` — client-side fetch wrappers for `/api/refine` (SSE), `/api/refine/complete`, `/api/variants`
 - `server/lib/claude.ts` — server-side Anthropic SDK: Opus 4.6, adaptive thinking, prompt caching (`cache_control: ephemeral`)
-- `server/lib/transcribe.ts` — spawns `python3 server/scripts/transcribe.py` with audio file, parses JSON output
+- `server/lib/transcribe.ts` — selects the configured transcription provider while preserving the common response contract
+- `server/lib/transcription/` — local faster-whisper and ElevenLabs Scribe provider implementations
 
 ### Recording flow
-`MainPanel.tsx` orchestrates: a single `getUserMedia` stream is shared by MediaRecorder (audio capture), AudioAnalyser (waveform + energy), and Web Speech API (interim transcript display). On stop, the audio blob goes to Whisper for final transcription. Web Speech API is fallback if Whisper fails.
+`MainPanel.tsx` orchestrates a single `getUserMedia` stream shared by MediaRecorder (audio capture) and AudioAnalyser (waveform + energy). Each session is pinned to its originating note, provider, and learned hints. Browser Web Speech is deliberately not invoked because it may use remote processing. On stop, the blob goes to the pinned provider; raw speech is stored separately while the new segment is appended to the latest working document.
 
 ### Refinement
 Three modes in `useRefinement.ts`: full-document streaming refinement, selection refinement (extracts 1 sentence context before/after), and parallel variant generation (3 temperatures: 0.2, 0.5, 0.9).
