@@ -1,0 +1,27 @@
+{
+  "name": "reader-lite",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Pared-down read-aloud app with word-level highlighting",
+  "engines": { "node": ">=22.13" },
+  "scripts": {
+    "start": "node --no-warnings=ExperimentalWarning --import tsx server/index.ts",
+    "dev": "node --no-warnings=ExperimentalWarning --watch --import tsx server/index.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "node --no-warnings=ExperimentalWarning --import tsx --test test/*.test.ts"
+  },
+  "dependencies": {
+    "@mozilla/readability": "^0.6.0",
+    "express": "^5.1.0",
+    "jszip": "^3.10.1",
+    "linkedom": "^0.18.12",
+    "tsx": "^4.20.6",
+    "unpdf": "^1.4.0"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.3",
+    "@types/node": "^22.18.0",
+    "typescript": "^5.9.3"
+  }
+}

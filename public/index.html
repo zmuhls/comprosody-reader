@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Reader</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%232f5bea'/><path d='M10 9v14l12-7z' fill='white'/></svg>">
+  <link rel="stylesheet" href="/styles.css?v=1">
+</head>
+<body>
+  <div id="login" class="login" hidden>
+    <form id="login-form" class="login-card">
+      <h1>Reader</h1>
+      <label for="password">Password</label>
+      <input id="password" type="password" autocomplete="current-password" required autofocus>
+      <button type="submit" class="primary">Sign in</button>
+      <p id="login-error" class="error" role="alert"></p>
+    </form>
+  </div>
+
+  <div id="app" class="app" hidden>
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-head">
+        <h1>Reader</h1>
+        <button id="new-btn" class="primary small">＋ Add</button>
+      </div>
+      <ul id="doc-list" class="doc-list" aria-label="Library"></ul>
+      <p id="empty-library" class="muted pad" hidden>Your library is empty. Add text, a link, or a PDF/EPUB.</p>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <button id="menu-btn" class="icon" aria-label="Library">☰</button>
+        <h2 id="doc-title" class="doc-title">Nothing open</h2>
+        <button id="delete-btn" class="icon" aria-label="Delete document" title="Delete" hidden>🗑</button>
+      </header>
+      <article id="reader" class="reader" aria-live="off">
+        <div class="welcome">
+          <p>Open something from your library, or add a new document.</p>
+          <p class="muted">Click any word to start reading from there. Space plays and pauses.</p>
+        </div>
+      </article>
+    </main>
+
+    <footer id="player" class="player">
+      <button id="back-btn" class="icon" aria-label="Back one passage" title="Back (←)">⏮</button>
+      <button id="play-btn" class="play" aria-label="Play">▶</button>
+      <button id="fwd-btn" class="icon" aria-label="Forward one passage" title="Forward (→)">⏭</button>
+      <div class="progress"><div id="progress-fill"></div></div>
+      <label class="speed">
+        <span class="sr">Speed</span>
+        <select id="speed">
+          <option>0.75</option><option selected>1</option><option>1.25</option><option>1.5</option>
+          <option>1.75</option><option>2</option><option>2.5</option><option>3</option>
+        </select><span>×</span>
+      </label>
+      <label class="voice">
+        <span class="sr">Voice</span>
+        <select id="voice"></select>
+      </label>
+      <span id="status" class="status" role="status"></span>
+    </footer>
+  </div>
+
+  <dialog id="add-dialog" class="add-dialog">
+    <form method="dialog" class="tabs" id="add-tabs">
+      <div role="tablist">
+        <button type="button" role="tab" data-tab="text" aria-selected="true">Paste text</button>
+        <button type="button" role="tab" data-tab="url" aria-selected="false">Web link</button>
+        <button type="button" role="tab" data-tab="file" aria-selected="false">PDF / EPUB</button>
+      </div>
+      <section data-panel="text">
+        <input id="text-title" placeholder="Title (optional)">
+        <textarea id="text-body" rows="10" placeholder="Paste anything to read aloud"></textarea>
+      </section>
+      <section data-panel="url" hidden>
+        <input id="url-input" type="url" placeholder="https://example.com/article">
+        <p class="muted">Pulls the main article text from the page. PDF links work too.</p>
+      </section>
+      <section data-panel="file" hidden>
+        <input id="file-input" type="file" accept=".pdf,.epub,.txt,.md,application/pdf,application/epub+zip,text/plain">
+        <p class="muted">PDFs need a text layer; scanned pages are not supported yet.</p>
+      </section>
+      <p id="add-error" class="error" role="alert"></p>
+      <div class="dialog-actions">
+        <button value="cancel" formnovalidate>Cancel</button>
+        <button id="add-submit" type="button" class="primary">Add to library</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="/app.js?v=1" type="module"></script>
+</body>
+</html>
