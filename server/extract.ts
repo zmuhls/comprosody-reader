@@ -74,7 +74,7 @@ export async function extractFromUrl(raw: string): Promise<Extracted> {
     await assertPublicUrl(url);
     res = await fetch(url, {
       redirect: 'manual',
-      headers: { 'User-Agent': 'Mozilla/5.0 (compatible; reader-lite/0.1)', Accept: 'text/html,application/xhtml+xml,application/pdf' },
+      headers: { 'User-Agent': 'Mozilla/5.0 (compatible; comprosody-lite/0.1)', Accept: 'text/html,application/xhtml+xml,application/pdf' },
       signal: AbortSignal.timeout(20_000),
     }).catch(() => {
       throw new ExtractError(502, 'Could not fetch that page');

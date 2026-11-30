@@ -1,7 +1,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 
-const COOKIE = 'reader_session';
+const COOKIE = 'comprosody_lite_session';
 const MAX_AGE_S = 60 * 60 * 24 * 60; // 60 days
 
 function sign(value: string, secret: string): string {
@@ -28,7 +28,7 @@ function readCookie(req: Request, name: string): string | undefined {
  */
 export function createAuth(password: string | undefined) {
   // Changing the password invalidates every existing session.
-  const secret = password ? createHmac('sha256', 'reader-lite-session').update(password).digest('hex') : '';
+  const secret = password ? createHmac('sha256', 'comprosody-lite-session').update(password).digest('hex') : '';
 
   function valid(req: Request): boolean {
     if (!password) return true;

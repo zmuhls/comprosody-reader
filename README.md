@@ -1,6 +1,6 @@
-# reader-lite
+# Comprosody Lite
 
-A pared-down read-aloud app in the spirit of Speechify. Paste text, import a
+A pared-down read-aloud app in the spirit of Speechify, built from parts of Comprosody. Paste text, import a
 web article, or upload a PDF or EPUB, and it reads aloud in your cloned voice,
 highlighting each word as it's spoken. The library is saved on the server, so
 your place carries across devices.

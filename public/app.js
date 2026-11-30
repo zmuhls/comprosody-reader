@@ -1,4 +1,4 @@
-// reader-lite browser app: library, reading pane, and a chunked player that
+// Comprosody Lite browser app: library, reading pane, and a chunked player that
 // highlights each word as it is spoken.
 
 const $ = (id) => document.getElementById(id);

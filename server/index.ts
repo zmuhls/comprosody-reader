@@ -205,5 +205,5 @@ app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
 });
 
 app.listen(PORT, () => {
-  console.log(`reader-lite on :${PORT} (provider: ${tts?.id ?? 'none'}, auth: ${auth.enabled ? 'on' : 'off'})`);
+  console.log(`comprosody-lite on :${PORT} (provider: ${tts?.id ?? 'none'}, auth: ${auth.enabled ? 'on' : 'off'})`);
 });
