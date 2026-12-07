@@ -70,3 +70,15 @@ test('html becomes paragraphs; whitespace is normalised', () => {
   assert.equal(htmlToText('<p>One <b>two</b></p><p>Three</p><script>x()</script>'), 'One two\n\nThree');
   assert.equal(cleanText('a \t b\n\n\n\nc'), 'a b\n\nc');
 });
+
+test('settings saved in the app override environment variables', async () => {
+  const { resolveConfig, providerFromConfig } = await import('../server/tts/index.ts');
+  const env = { ELEVENLABS_API_KEY: 'env_key_123456', ELEVENLABS_VOICE_ID: 'envvoice' } as NodeJS.ProcessEnv;
+  const saved: Record<string, string> = { elevenlabsApiKey: 'app_key_abcdef' };
+  const config = resolveConfig((k) => saved[k], env);
+  assert.equal(config.elevenlabsApiKey, 'app_key_abcdef');
+  assert.equal(config.elevenlabsVoiceId, 'envvoice');
+  assert.equal(config.provider, 'elevenlabs');
+  assert.equal(providerFromConfig(resolveConfig(() => undefined, {} as NodeJS.ProcessEnv)), null);
+  assert.equal(providerFromConfig(resolveConfig((k) => ({ provider: 'qwen' } as Record<string, string>)[k], {} as NodeJS.ProcessEnv)), null);
+});

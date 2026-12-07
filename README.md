@@ -32,6 +32,16 @@ npm run dev            # http://localhost:3000
 npm test && npm run typecheck
 ```
 
+## Voice settings in the app
+
+The ⚙ button opens Voice settings, where you paste an ElevenLabs API key or
+point the app at your Qwen voice server. A key is checked against ElevenLabs
+before it is saved, then stored in the server's database on the Railway volume
+and never sent back to the browser (only its last four characters show). A
+value saved in the app overrides the matching environment variable below, and
+it takes effect at once, with no redeploy. The voice picked in the player
+becomes the default on every device.
+
 ## Environment
 
 | Variable | Purpose |

@@ -2,17 +2,56 @@ import { createElevenLabsProvider } from './elevenlabs.ts';
 import { createQwenProvider } from './qwen.ts';
 import type { TtsProvider } from './types.ts';
 
-/** TTS_PROVIDER=elevenlabs (default) or qwen. Returns null when unconfigured. */
-export function providerFromEnv(env = process.env): TtsProvider | null {
-  const choice = (env.TTS_PROVIDER || 'elevenlabs').toLowerCase();
-  if (choice === 'qwen') {
-    if (!env.QWEN_TTS_URL) return null;
-    return createQwenProvider({ url: env.QWEN_TTS_URL, token: env.QWEN_TTS_TOKEN, voiceId: env.QWEN_VOICE_ID });
+/**
+ * Voice settings. Each value comes from the in-app Settings dialog when
+ * saved there, otherwise from the matching environment variable.
+ */
+export interface VoiceConfig {
+  provider: 'elevenlabs' | 'qwen';
+  elevenlabsApiKey?: string;
+  elevenlabsVoiceId?: string;
+  elevenlabsModel?: string;
+  qwenUrl?: string;
+  qwenToken?: string;
+  qwenVoiceId?: string;
+}
+
+export const SETTING_ENV: Record<Exclude<keyof VoiceConfig, 'provider'> | 'provider', string> = {
+  provider: 'TTS_PROVIDER',
+  elevenlabsApiKey: 'ELEVENLABS_API_KEY',
+  elevenlabsVoiceId: 'ELEVENLABS_VOICE_ID',
+  elevenlabsModel: 'ELEVENLABS_MODEL',
+  qwenUrl: 'QWEN_TTS_URL',
+  qwenToken: 'QWEN_TTS_TOKEN',
+  qwenVoiceId: 'QWEN_VOICE_ID',
+};
+
+export function resolveConfig(
+  saved: (key: string) => string | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): VoiceConfig {
+  const pick = (key: keyof VoiceConfig) => saved(key) || env[SETTING_ENV[key]] || undefined;
+  return {
+    provider: pick('provider')?.toLowerCase() === 'qwen' ? 'qwen' : 'elevenlabs',
+    elevenlabsApiKey: pick('elevenlabsApiKey'),
+    elevenlabsVoiceId: pick('elevenlabsVoiceId'),
+    elevenlabsModel: pick('elevenlabsModel'),
+    qwenUrl: pick('qwenUrl'),
+    qwenToken: pick('qwenToken'),
+    qwenVoiceId: pick('qwenVoiceId'),
+  };
+}
+
+/** Returns null when the chosen provider is not configured yet. */
+export function providerFromConfig(config: VoiceConfig): TtsProvider | null {
+  if (config.provider === 'qwen') {
+    if (!config.qwenUrl) return null;
+    return createQwenProvider({ url: config.qwenUrl, token: config.qwenToken, voiceId: config.qwenVoiceId });
   }
-  if (!env.ELEVENLABS_API_KEY) return null;
+  if (!config.elevenlabsApiKey) return null;
   return createElevenLabsProvider({
-    apiKey: env.ELEVENLABS_API_KEY,
-    model: env.ELEVENLABS_MODEL,
-    voiceId: env.ELEVENLABS_VOICE_ID,
+    apiKey: config.elevenlabsApiKey,
+    model: config.elevenlabsModel,
+    voiceId: config.elevenlabsVoiceId,
   });
 }

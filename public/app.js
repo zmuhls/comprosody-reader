@@ -162,20 +162,110 @@ $('add-submit').addEventListener('click', async () => {
   }
 });
 
+// ---------- Settings ----------
+
+let settings = null;
+const providerRadios = () => [...document.querySelectorAll('input[name="provider"]')];
+
+function showProviderSection(provider) {
+  document.querySelectorAll('[data-prov]').forEach((s) => { s.hidden = s.dataset.prov !== provider; });
+}
+providerRadios().forEach((r) => r.addEventListener('change', () => showProviderSection(r.value)));
+
+async function openSettings(message = '') {
+  $('settings-error').textContent = message;
+  try { settings = await api('/settings'); } catch (err) { $('settings-error').textContent = err.message; }
+  if (settings) {
+    providerRadios().forEach((r) => { r.checked = r.value === settings.provider; });
+    showProviderSection(settings.provider);
+    const el = settings.elevenlabs;
+    $('el-key').value = '';
+    $('el-key-state').textContent = el.keySet
+      ? `Key saved (ending ${el.keyHint})${el.keySource === 'server' ? ', set as a Railway variable' : ''}.`
+      : 'No key saved yet.';
+    $('el-key-clear').hidden = el.keySource !== 'app';
+    $('qwen-url').value = settings.qwen.url;
+    $('qwen-token').value = '';
+    $('qwen-token-state').textContent = settings.qwen.tokenSet ? 'A token is saved.' : '';
+    $('qwen-voice').value = settings.qwen.voiceId;
+  }
+  $('sidebar').classList.remove('open');
+  if (!$('settings-dialog').open) $('settings-dialog').showModal();
+  if (settings && !settings.elevenlabs.keySet && settings.provider === 'elevenlabs') $('el-key').focus();
+}
+
+async function saveSettings(body) {
+  await api('/settings', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+}
+
+$('settings-btn').addEventListener('click', () => openSettings());
+$('settings-cancel').addEventListener('click', () => $('settings-dialog').close());
+$('el-key-clear').addEventListener('click', async () => {
+  if (!confirm('Remove the saved ElevenLabs key?')) return;
+  try { await saveSettings({ clearElevenlabsKey: true }); await openSettings(); loadVoices(); }
+  catch (err) { $('settings-error').textContent = err.message; }
+});
+$('settings-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const btn = $('settings-save');
+  $('settings-error').textContent = '';
+  const provider = providerRadios().find((r) => r.checked)?.value || 'elevenlabs';
+  const body = { provider };
+  if ($('el-key').value.trim()) body.elevenlabsApiKey = $('el-key').value.trim();
+  if (provider === 'qwen') {
+    body.qwenUrl = $('qwen-url').value.trim();
+    body.qwenVoiceId = $('qwen-voice').value.trim();
+    if ($('qwen-token').value.trim()) body.qwenToken = $('qwen-token').value.trim();
+  }
+  btn.disabled = true;
+  btn.textContent = body.elevenlabsApiKey ? 'Checking key…' : 'Saving…';
+  try {
+    await saveSettings(body);
+    $('el-key').value = '';
+    $('qwen-token').value = '';
+    $('settings-dialog').close();
+    speechCache.clear();
+    await loadVoices();
+    if ($('voice').options.length) setStatus('Voice ready');
+  } catch (err) {
+    $('settings-error').textContent = err.message;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Save';
+  }
+});
+
 // ---------- Voices & speed ----------
 
+let voiceProvider = null;
 async function loadVoices() {
   const select = $('voice');
   try {
     const { provider, defaultVoiceId, voices } = await api('/voices');
-    if (!provider) { setStatus('No voice provider configured on the server', true); return; }
+    voiceProvider = provider;
+    if (!provider) {
+      select.replaceChildren();
+      const el = $('status');
+      el.classList.add('err');
+      el.textContent = 'No voice yet. ';
+      const b = document.createElement('button');
+      b.className = 'linkish';
+      b.textContent = 'Add your ElevenLabs key';
+      b.addEventListener('click', () => openSettings());
+      el.append(b);
+      return false;
+    }
     const saved = store.get('voice', '');
     select.replaceChildren(...voices.map((v) => new Option(v.category === 'cloned' ? `★ ${v.name}` : v.name, v.id)));
     select.value = voices.some((v) => v.id === saved) ? saved : defaultVoiceId || voices[0]?.id || '';
-  } catch (err) { setStatus(err.message, true); }
+    setStatus('');
+    return true;
+  } catch (err) { setStatus(err.message, true); return true; }
 }
 $('voice').addEventListener('change', () => {
   store.set('voice', $('voice').value);
+  // Remember the pick as the default on every device too.
+  if (voiceProvider === 'elevenlabs') saveSettings({ elevenlabsVoiceId: $('voice').value }).catch(() => {});
   speechCache.clear();
   if (playing) playFrom(cursor);
 });
@@ -392,7 +482,8 @@ if ('mediaSession' in navigator) {
 async function start() {
   $('login').hidden = true;
   $('app').hidden = false;
-  await Promise.all([loadLibrary(), loadVoices()]);
+  const [, hasVoice] = await Promise.all([loadLibrary(), loadVoices()]);
+  if (hasVoice === false) openSettings('Paste your ElevenLabs API key to start reading.');
   const last = store.get('lastDoc', '');
   if (last && docs.some((d) => d.id === last)) openDoc(last);
 }

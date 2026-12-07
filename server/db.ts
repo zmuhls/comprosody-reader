@@ -31,7 +31,16 @@ export function openLibrary(dataDir: string) {
       created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
       updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
     );
+    CREATE TABLE IF NOT EXISTS settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
   `);
+  const getSetting = db.prepare('SELECT value FROM settings WHERE key = ?');
+  const putSetting = db.prepare(
+    'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+  );
+  const deleteSetting = db.prepare('DELETE FROM settings WHERE key = ?');
   const list = db.prepare(
     'SELECT id, title, source, length(text) AS chars, position, created_at, updated_at FROM docs ORDER BY updated_at DESC',
   );
@@ -54,6 +63,14 @@ export function openLibrary(dataDir: string) {
     setPosition: (id: string, position: number) => setPosition.run(position, id).changes > 0,
     rename: (id: string, title: string) => rename.run(title.slice(0, 300), id).changes > 0,
     remove: (id: string) => remove.run(id).changes > 0,
+    settings: {
+      get: (key: string) => (getSetting.get(key) as { value: string } | undefined)?.value,
+      /** Empty string or null removes the setting. */
+      set(key: string, value: string | null): void {
+        if (value === null || value === '') deleteSetting.run(key);
+        else putSetting.run(key, value);
+      },
+    },
   };
 }
 

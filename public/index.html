@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Comprosody Lite</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%232f5bea'/><path d='M10 9v14l12-7z' fill='white'/></svg>">
-  <link rel="stylesheet" href="/styles.css?v=1">
+  <link rel="stylesheet" href="/styles.css?v=3">
 </head>
 <body>
   <div id="login" class="login" hidden>
@@ -22,7 +22,10 @@
     <aside id="sidebar" class="sidebar">
       <div class="sidebar-head">
         <h1>Comprosody Lite</h1>
-        <button id="new-btn" class="primary small">＋ Add</button>
+        <div class="head-actions">
+          <button id="settings-btn" class="small" aria-label="Settings" title="Settings">⚙</button>
+          <button id="new-btn" class="primary small">＋ Add</button>
+        </div>
       </div>
       <ul id="doc-list" class="doc-list" aria-label="Library"></ul>
       <p id="empty-library" class="muted pad" hidden>Your library is empty. Add text, a link, or a PDF/EPUB.</p>
@@ -89,6 +92,38 @@
     </form>
   </dialog>
 
-  <script src="/app.js?v=1" type="module"></script>
+  <dialog id="settings-dialog" class="add-dialog">
+    <form id="settings-form" class="settings" autocomplete="off">
+      <h2>Voice settings</h2>
+      <fieldset class="provider-pick">
+        <legend>Read with</legend>
+        <label><input type="radio" name="provider" value="elevenlabs" checked> ElevenLabs</label>
+        <label><input type="radio" name="provider" value="qwen"> My Qwen voice server</label>
+      </fieldset>
+      <section data-prov="elevenlabs">
+        <label for="el-key">ElevenLabs API key</label>
+        <input id="el-key" type="password" placeholder="Paste a new key" autocomplete="off" spellcheck="false">
+        <p class="muted small-print"><span id="el-key-state">No key saved.</span>
+          <button type="button" id="el-key-clear" class="linkish" hidden>Remove saved key</button></p>
+        <p class="muted small-print">Create one at elevenlabs.io under Developers → API keys. It needs text-to-speech and voices (read) access. The key stays on your server and is never shown again.</p>
+      </section>
+      <section data-prov="qwen" hidden>
+        <label for="qwen-url">Server address</label>
+        <input id="qwen-url" type="url" placeholder="https://your-tunnel.example.com/tts">
+        <label for="qwen-token">Access token (optional)</label>
+        <input id="qwen-token" type="password" placeholder="Leave blank to keep the saved token">
+        <p class="muted small-print"><span id="qwen-token-state"></span></p>
+        <label for="qwen-voice">Voice name</label>
+        <input id="qwen-voice" placeholder="default">
+      </section>
+      <p id="settings-error" class="error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" id="settings-cancel">Cancel</button>
+        <button type="submit" id="settings-save" class="primary">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="/app.js?v=2" type="module"></script>
 </body>
 </html>

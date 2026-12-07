@@ -7,8 +7,8 @@ import { createAuth } from './auth.ts';
 import { chunkText } from './chunk.ts';
 import { openLibrary } from './db.ts';
 import { cleanText, ExtractError, extractEpub, extractFromUrl, extractPdf, MAX_DOC_CHARS } from './extract.ts';
-import { providerFromEnv } from './tts/index.ts';
-import { TtsError, type SynthesisResult } from './tts/types.ts';
+import { providerFromConfig, resolveConfig, type VoiceConfig } from './tts/index.ts';
+import { TtsError, type SynthesisResult, type TtsProvider } from './tts/types.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const DATA_DIR = resolve(process.env.DATA_DIR || './data');
@@ -23,7 +23,20 @@ if (production && !process.env.APP_PASSWORD) {
 mkdirSync(AUDIO_DIR, { recursive: true });
 const library = openLibrary(DATA_DIR);
 const auth = createAuth(process.env.APP_PASSWORD);
-const tts = providerFromEnv();
+// The voice provider is rebuilt whenever Settings change, so a key pasted in
+// the app takes effect without a redeploy.
+let cachedProvider: { config: string; provider: TtsProvider | null } | undefined;
+function voiceConfig(): VoiceConfig {
+  return resolveConfig((key) => library.settings.get(key));
+}
+function currentTts(): TtsProvider | null {
+  const config = voiceConfig();
+  const fingerprint = JSON.stringify(config);
+  if (cachedProvider?.config !== fingerprint) {
+    cachedProvider = { config: fingerprint, provider: providerFromConfig(config) };
+  }
+  return cachedProvider.provider;
+}
 
 const app = express();
 app.set('trust proxy', 1);
@@ -35,7 +48,7 @@ app.use((_req, res, next) => {
 });
 
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, provider: tts?.id ?? null });
+  res.json({ ok: true, provider: currentTts()?.id ?? null });
 });
 
 app.post('/api/login', express.json(), (req, res) => auth.login(req, res));
@@ -116,8 +129,98 @@ api.delete('/docs/:id', (req, res) => {
 
 // ---------- Speech ----------
 
+// ---------- Settings ----------
+
+function hint(secret: string | undefined): string | null {
+  return secret ? `…${secret.slice(-4)}` : null;
+}
+
+api.get('/settings', (_req, res) => {
+  const config = voiceConfig();
+  const savedKey = library.settings.get('elevenlabsApiKey');
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({
+    provider: config.provider,
+    elevenlabs: {
+      keySet: Boolean(config.elevenlabsApiKey),
+      keyHint: hint(config.elevenlabsApiKey),
+      keySource: savedKey ? 'app' : config.elevenlabsApiKey ? 'server' : null,
+      voiceId: config.elevenlabsVoiceId ?? null,
+    },
+    qwen: {
+      url: config.qwenUrl ?? '',
+      tokenSet: Boolean(config.qwenToken),
+      voiceId: config.qwenVoiceId ?? '',
+    },
+  });
+});
+
+const SECRET_RE = /^[\x21-\x7e]{8,256}$/u; // printable, no spaces
+
+api.put('/settings', express.json(), async (req, res, next) => {
+  try {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const str = (v: unknown) => (typeof v === 'string' ? v.trim() : undefined);
+    const updates: Array<[string, string | null]> = [];
+
+    const provider = str(body.provider);
+    if (provider !== undefined) {
+      if (provider !== 'elevenlabs' && provider !== 'qwen') throw new TtsError(400, 'Unknown voice provider');
+      updates.push(['provider', provider]);
+    }
+
+    const key = str(body.elevenlabsApiKey);
+    if (body.clearElevenlabsKey === true) updates.push(['elevenlabsApiKey', null]);
+    else if (key) {
+      if (!SECRET_RE.test(key)) throw new TtsError(400, 'That does not look like an ElevenLabs API key');
+      // Check the key against ElevenLabs before saving it.
+      const probe = providerFromConfig({ provider: 'elevenlabs', elevenlabsApiKey: key });
+      try {
+        await probe!.listVoices();
+      } catch {
+        throw new TtsError(400, 'ElevenLabs rejected that key. Check it, and that it can read voices.');
+      }
+      updates.push(['elevenlabsApiKey', key]);
+    }
+
+    const voiceId = str(body.elevenlabsVoiceId);
+    if (voiceId !== undefined) {
+      if (voiceId && !/^[A-Za-z0-9_-]{1,128}$/u.test(voiceId)) throw new TtsError(400, 'Invalid voice ID');
+      updates.push(['elevenlabsVoiceId', voiceId || null]);
+    }
+
+    const qwenUrl = str(body.qwenUrl);
+    if (qwenUrl !== undefined) {
+      if (qwenUrl) {
+        let parsed: URL;
+        try {
+          parsed = new URL(qwenUrl);
+        } catch {
+          throw new TtsError(400, 'The Qwen server address is not a valid link');
+        }
+        if (parsed.protocol !== 'https:') throw new TtsError(400, 'The Qwen server address must start with https://');
+      }
+      updates.push(['qwenUrl', qwenUrl || null]);
+    }
+    const qwenToken = str(body.qwenToken);
+    if (body.clearQwenToken === true) updates.push(['qwenToken', null]);
+    else if (qwenToken) {
+      if (!SECRET_RE.test(qwenToken)) throw new TtsError(400, 'That Qwen token has unexpected characters');
+      updates.push(['qwenToken', qwenToken]);
+    }
+    const qwenVoiceId = str(body.qwenVoiceId);
+    if (qwenVoiceId !== undefined) updates.push(['qwenVoiceId', qwenVoiceId.slice(0, 128) || null]);
+
+    for (const [k, v] of updates) library.settings.set(k, v);
+    res.status(204).end();
+  } catch (error) {
+    next(error);
+  }
+});
+
 api.get('/voices', async (_req, res, next) => {
   try {
+    const tts = currentTts();
     if (!tts) return void res.json({ provider: null, defaultVoiceId: null, voices: [] });
     const voices = await tts.listVoices();
     res.json({ provider: tts.id, defaultVoiceId: tts.defaultVoiceId() ?? voices[0]?.id ?? null, voices });
@@ -136,7 +239,8 @@ interface CachedSpeech {
 const inflight = new Map<string, Promise<CachedSpeech>>();
 
 async function speechFor(text: string, voiceId: string): Promise<CachedSpeech> {
-  if (!tts) throw new TtsError(503, 'No voice provider is configured (set ELEVENLABS_API_KEY)');
+  const tts = currentTts();
+  if (!tts) throw new TtsError(503, 'Add your ElevenLabs key in Settings first');
   const key = createHash('sha256').update(`${tts.modelId}\0${voiceId}\0${text}`).digest('hex');
   const meta = join(AUDIO_DIR, `${key}.json`);
   const cached = await readFile(meta, 'utf8').then((s) => JSON.parse(s) as CachedSpeech).catch(() => undefined);
@@ -164,7 +268,7 @@ api.post('/docs/:id/speech', express.json(), async (req, res, next) => {
     const chunks = chunkText(doc.text);
     const chunk = chunks[Number(req.body?.chunk)];
     if (!chunk) return void res.status(400).json({ error: 'No such passage' });
-    const voiceId = typeof req.body?.voiceId === 'string' && req.body.voiceId ? req.body.voiceId : tts?.defaultVoiceId();
+    const voiceId = typeof req.body?.voiceId === 'string' && req.body.voiceId ? req.body.voiceId : currentTts()?.defaultVoiceId();
     if (!voiceId) return void res.status(400).json({ error: 'Pick a voice first' });
     const speech = await speechFor(doc.text.slice(chunk.start, chunk.end), voiceId);
     res.json({
@@ -205,5 +309,5 @@ app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
 });
 
 app.listen(PORT, () => {
-  console.log(`comprosody-lite on :${PORT} (provider: ${tts?.id ?? 'none'}, auth: ${auth.enabled ? 'on' : 'off'})`);
+  console.log(`comprosody-lite on :${PORT} (provider: ${currentTts()?.id ?? 'none'}, auth: ${auth.enabled ? 'on' : 'off'})`);
 });
