@@ -63,7 +63,7 @@ Everything is optional.
 | `ELEVENLABS_VOICE_ID` | Default voice. Without it, your first cloned voice is used. |
 | `ELEVENLABS_MODEL` | Default `eleven_multilingual_v2`. |
 | `TTS_PROVIDER` | `elevenlabs` (default) or `qwen`. |
-| `QWEN_TTS_URL`, `QWEN_TTS_TOKEN`, `QWEN_VOICE_ID` | A Qwen voice server set by hand. Normally the server registers itself (see below). |
+| `QWEN_TTS_URL`, `QWEN_TTS_TOKEN`, `QWEN_VOICE_ID` | A Qwen voice server set by hand. Normally it is entered in Settings, or the voice server registers itself through the voice kit (see below). |
 | `VOICE_KIT_KEY` | Secret that lets your own computer fetch the voice recording and connect its voice server. Unset, the kit is off. |
 | `DAILY_CHAR_LIMIT` | Characters of new audio allowed per UTC day. `0` (default) means no limit. Replays never count. |
 | `AUDIO_CACHE_MAX_MB` | Disk budget for saved audio, default `2048`. The least recently played passages are removed first. |
@@ -113,24 +113,38 @@ The repo includes a `Dockerfile`.
 ## Your own Qwen voice
 
 The app can read in a Qwen3-TTS clone of your voice that runs on your own
-computer (a machine with an NVIDIA GPU is the comfortable choice). One command
-on that computer starts everything:
+computer (a machine with an NVIDIA GPU is the comfortable choice).
+`legion/qwen_voice_server.py` is the whole voice side in one file. It needs
+only `uv` and works with any build of this app that has a Qwen voice setting.
+
+With a recording of your voice on that computer:
 
 ```sh
 uv run https://raw.githubusercontent.com/zmuhls/comprosody-reader/comprosody-lite/legion/qwen_voice_server.py \
-  --app https://your-app.up.railway.app --key YOUR_VOICE_KIT_KEY
+  --ref-audio ~/my_voice.wav --funnel
 ```
 
-`legion/qwen_voice_server.py` then:
+It then:
 
 1. sets up its own Python environment with the right PyTorch build (first run only);
-2. fetches your reference recording and transcript from the app;
+2. takes the reference from the recording. A long recording is cut to about
+   twelve seconds that start and end in a pause, and the words are written by
+   listening to it. Names and unusual words are often misheard, so check the
+   printed transcript, or give the exact stretch and words yourself with
+   `--ref-start`, `--ref-end` and `--ref-text`. The clip is kept, so later
+   runs need no reference arguments;
 3. loads Qwen3-TTS (1.7B on a GPU with 7 GB or more, otherwise 0.6B) and builds the voice once;
-4. opens a Cloudflare quick tunnel and tells the app its address.
+4. publishes itself. `--funnel` uses Tailscale Funnel, so the address is this
+   machine's fixed `https://<machine>.<tailnet>.ts.net/tts`. Without it, a
+   Cloudflare quick tunnel gives a new address on every start;
+5. prints the server address and access token. Enter them once in the app's
+   voice settings. The token is made on the first run and kept, so with
+   `--funnel` nothing has to be entered again.
 
-The app switches to "My Qwen voice server" by itself. Leave the window open
-while you listen; when the computer is off, the app says the voice server is
-not answering and passages already heard still play from saved audio.
+Leave the window open while you listen, or add `--install-service` (Linux) to
+run it in the background and start it with the computer. When the computer is
+off, the app says the voice server is not answering and passages already heard
+still play from saved audio.
 
 How it keeps the voice clean:
 
@@ -142,8 +156,19 @@ How it keeps the voice clean:
   audio for its text is generated again; a last attempt uses the voice
   identity alone, which cannot echo the reference recording.
 - **Runaway limit.** Every generation is capped in length for its text.
+- **A clip with clean edges.** A reference cut in the middle of a word makes
+  the voice begin sentences with a stray sound, and silence added at its end
+  makes it ramble, so the clip starts and ends in a pause and trailing silence
+  is trimmed.
 
-Setting it up on the app side:
+### Letting the app hold the recording (voice kit)
+
+The app can hand the recording to the voice server and learn its address by
+itself, so nothing is copied or typed by hand:
+
+```sh
+uv run .../legion/qwen_voice_server.py --app https://your-app.up.railway.app --key YOUR_VOICE_KIT_KEY
+```
 
 1. Put `ref.wav` (6 to 15 seconds of clean speech that ends right at its last
    word, with no silence added) and `ref.txt` (its exact words) in `voice/`.
@@ -151,6 +176,17 @@ Setting it up on the app side:
    travel with the app (`.railwayignore` lists what to leave behind).
 2. Set `VOICE_KIT_KEY` to a long random value. The kit endpoints
    (`/api/voice-kit/...`) answer only to that key and do not exist without it.
+
+### The pieces
+
+Each part stands alone, so it can be dropped into another build of the app:
+
+| Piece | File | What it needs from the app |
+| --- | --- | --- |
+| Voice server | `legion/qwen_voice_server.py` | Nothing. It speaks the contract below. |
+| Speech client | `server/tts/qwen.ts` | Address, token and voice name. |
+| Passage size and pacing | `PROVIDER_TRAITS` in `server/tts/index.ts` | Used where passages are cut and queued. |
+| Voice kit | `server/voiceKit.ts` | Mounted at `/api/voice-kit` ahead of any sign-in check, with a `connect` callback that decides what a newly announced voice server means (which settings to store, who may use the voice). |
 
 The speech contract is small, so any server can stand in:
 
@@ -162,6 +198,8 @@ Authorization: Bearer <token>              (when set)
 -> optional header  X-Segments: [[endOffsetInText, seconds], ...]
 ```
 
+Any GET on the voice server answers with its status (`model`, `device`), and
+with 401 when a wrong token is sent, so an app can test the connection.
 Without `X-Segments`, highlighting is estimated across the whole passage.
 Passages are about 700 characters for this provider (1,800 for ElevenLabs), so
 a home GPU starts speaking sooner.

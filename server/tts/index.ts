@@ -17,6 +17,17 @@ export interface VoiceConfig {
   qwenModel?: string;
 }
 
+/**
+ * How each provider's work is cut up. A cloud voice takes long passages and a
+ * couple of requests at once. A voice server on a home GPU answers sooner on
+ * short passages and makes one at a time; a tunnel in front of it also drops
+ * any request left waiting too long, so those are sent strictly one by one.
+ */
+export const PROVIDER_TRAITS: Record<VoiceConfig['provider'], { passageChars: number; atOnce: number }> = {
+  elevenlabs: { passageChars: 1800, atOnce: 2 },
+  qwen: { passageChars: 700, atOnce: 1 },
+};
+
 export const SETTING_ENV: Record<keyof VoiceConfig, string> = {
   provider: 'TTS_PROVIDER',
   elevenlabsApiKey: 'ELEVENLABS_API_KEY',

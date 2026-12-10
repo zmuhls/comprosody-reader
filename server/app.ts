@@ -1,5 +1,5 @@
-import { createHash, timingSafeEqual } from 'node:crypto';
-import { existsSync, mkdirSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import compression from 'compression';
 import express, { type NextFunction, type Request, type Response } from 'express';
@@ -9,9 +9,9 @@ import { chunkText, type Chunk } from './chunk.ts';
 import { MAX_DOCS, openLibrary } from './db.ts';
 import { capText, cleanText, ExtractError, extractEpub, extractFromUrl, extractPdf, extractTextFile, unwrapHardWrapped } from './extract.ts';
 import { createRateLimiter, createSemaphore } from './limits.ts';
-import { safeRequest } from './net.ts';
-import { providerFromConfig, resolveConfig, type VoiceConfig } from './tts/index.ts';
+import { PROVIDER_TRAITS, providerFromConfig, resolveConfig, type VoiceConfig } from './tts/index.ts';
 import { TtsError, type TtsProvider, type Voice } from './tts/types.ts';
+import { createVoiceKit, voiceServerOnline } from './voiceKit.ts';
 
 export interface AppOptions {
   dataDir: string;
@@ -45,16 +45,6 @@ const CSP = [
 ].join('; ');
 
 const SECRET_RE = /^[\x21-\x7e]{8,256}$/u; // printable, no spaces
-// A home GPU answers sooner on short passages, so a self-hosted voice gets smaller ones.
-const PASSAGE_CHARS = { elevenlabs: 1800, qwen: 700 } as const;
-
-/** The voice server's status address, next to its speech address. */
-function healthUrl(speechUrl: URL): URL {
-  const health = new URL(speechUrl);
-  health.pathname = health.pathname.replace(/\/tts\/?$/u, '') + '/health';
-  health.search = '';
-  return health;
-}
 
 function intFrom(env: NodeJS.ProcessEnv, name: string, fallback: number): number {
   const raw = env[name];
@@ -78,12 +68,10 @@ export function createApp(options: AppOptions) {
 
   /** Characters of new synthesis allowed per UTC day. 0 means no limit. */
   const dailyCharLimit = intFrom(env, 'DAILY_CHAR_LIMIT', 0);
-  // A cloud provider takes a couple of requests at once. A home voice server
-  // makes one passage at a time, and its tunnel drops any request left
-  // waiting past 100 seconds, so those are sent strictly one by one.
+  // How many passages each provider makes at once (see PROVIDER_TRAITS).
   const synthesisSlots = {
-    elevenlabs: createSemaphore(Math.max(1, intFrom(env, 'TTS_CONCURRENCY', 2))),
-    qwen: createSemaphore(1),
+    elevenlabs: createSemaphore(Math.max(1, intFrom(env, 'TTS_CONCURRENCY', PROVIDER_TRAITS.elevenlabs.atOnce))),
+    qwen: createSemaphore(PROVIDER_TRAITS.qwen.atOnce),
   };
   // Per-address ceilings. They sit far above one person's use and exist to
   // stop a runaway client or a stranger from burning credit or disk.
@@ -124,7 +112,7 @@ export function createApp(options: AppOptions) {
   const chunkMemo = new Map<string, Chunk[]>();
   /** The document's passages at the size that suits the current voice provider. */
   function chunksFor(doc: { id: string; text: string }): Chunk[] {
-    const size = PASSAGE_CHARS[voiceConfig().provider];
+    const size = PROVIDER_TRAITS[voiceConfig().provider].passageChars;
     const key = `${doc.id}:${size}`;
     let chunks = chunkMemo.get(key);
     if (!chunks) {
@@ -181,78 +169,28 @@ export function createApp(options: AppOptions) {
   // ---------- Voice kit ----------
   // Lets the owner's own machine (legion/qwen_voice_server.py) fetch the
   // reference recording and announce its address. It is gated by its own key,
-  // VOICE_KIT_KEY, not by the sign-in password, and is absent without one.
+  // VOICE_KIT_KEY, not by the sign-in, so it is mounted ahead of the sign-in check.
 
-  const kitKey = env.VOICE_KIT_KEY?.trim();
-  const kitDir = resolve(options.voiceKitDir ?? env.VOICE_KIT_DIR ?? 'voice');
-  const kitFiles = { 'ref.wav': 'audio/wav', 'ref.txt': 'text/plain; charset=utf-8' } as const;
-  const kitReady = Boolean(kitKey) && Object.keys(kitFiles).every((name) => existsSync(join(kitDir, name)));
-  const kitLimiter = createRateLimiter(40, 10 * 60_000, now);
-
-  function kitAuthorized(req: Request, res: Response): boolean {
-    if (!kitReady || !kitKey) {
-      res.status(404).json({ error: 'Not found' });
-      return false;
-    }
-    const wait = kitLimiter.hit(clientOf(req));
-    if (wait) {
-      res.setHeader('Retry-After', String(wait));
-      res.status(429).json({ error: 'Too many requests' });
-      return false;
-    }
-    const given = Buffer.from(req.get('authorization') ?? '');
-    const expected = Buffer.from(`Bearer ${kitKey}`);
-    if (given.length !== expected.length || !timingSafeEqual(given, expected)) {
-      res.status(401).json({ error: 'Wrong voice kit key' });
-      return false;
-    }
-    return true;
-  }
-
-  app.get('/api/voice-kit/:file', (req, res) => {
-    if (!kitAuthorized(req, res)) return;
-    const name = req.params.file as keyof typeof kitFiles;
-    if (!Object.hasOwn(kitFiles, name)) return void res.status(404).json({ error: 'Not found' });
-    res.type(kitFiles[name]).sendFile(join(kitDir, name));
+  const voiceKit = createVoiceKit({
+    key: env.VOICE_KIT_KEY,
+    dir: options.voiceKitDir ?? env.VOICE_KIT_DIR ?? 'voice',
+    clientOf,
+    now,
+    log,
+    allowPrivateNetwork: options.allowPrivateNetwork,
+    // A voice server that announces itself becomes the app's voice.
+    connect: (server) =>
+      library.settings.setMany([
+        ['provider', 'qwen'],
+        ['qwenUrl', server.url],
+        ['qwenToken', server.token],
+        ['qwenVoiceId', server.voice],
+        ['qwenModel', server.model],
+        ['qwenDevice', server.device],
+        ['qwenConnectedAt', server.connectedAt],
+      ]),
   });
-
-  app.post('/api/voice-kit/register', express.json({ limit: '10kb' }), async (req, res) => {
-    if (!kitAuthorized(req, res)) return;
-    const body = (req.body ?? {}) as Record<string, unknown>;
-    const text = (v: unknown, max: number) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
-    const token = text(body.token, 256);
-    let url: URL;
-    try {
-      url = new URL(text(body.url, 500));
-    } catch {
-      throw new TtsError(400, 'That is not a valid address');
-    }
-    if (url.protocol !== 'https:' && !options.allowPrivateNetwork) throw new TtsError(400, 'The address must start with https://');
-    if (!SECRET_RE.test(token)) throw new TtsError(400, 'The access token is missing or malformed');
-
-    // Only switch the app over once the address really answers from here.
-    let reachable = false;
-    try {
-      const probe = await safeRequest(healthUrl(url), { timeoutMs: 8000, maxBytes: 4096, allowPrivate: options.allowPrivateNetwork });
-      reachable = probe.status === 200;
-    } catch {
-      reachable = false;
-    }
-    if (!reachable) throw new TtsError(502, 'The app could not reach that address yet', true);
-
-    const clean = (v: unknown, max: number) => text(v, max).replace(/[^\w .()\-:/]/gu, '');
-    library.settings.setMany([
-      ['provider', 'qwen'],
-      ['qwenUrl', url.toString()],
-      ['qwenToken', token],
-      ['qwenVoiceId', clean(body.voice, 64) || 'my-voice'],
-      ['qwenModel', clean(body.model, 80) || null],
-      ['qwenDevice', clean(body.device, 80) || null],
-      ['qwenConnectedAt', new Date(now()).toISOString()],
-    ]);
-    log(`[voice-kit] voice server connected: ${clean(body.model, 80) || 'unknown model'} on ${clean(body.device, 80) || 'unknown device'}`);
-    res.json({ ok: true });
-  });
+  app.use('/api/voice-kit', voiceKit.router);
 
   const api = express.Router();
   api.use((req, res, next) => auth.require(req, res, next));
@@ -364,13 +302,7 @@ export function createApp(options: AppOptions) {
       return void res.json({ provider: 'elevenlabs', configured: Boolean(config.elevenlabsApiKey), online: Boolean(config.elevenlabsApiKey) });
     }
     if (!config.qwenUrl) return void res.json({ provider: 'qwen', configured: false, online: false });
-    let online = false;
-    try {
-      const probe = await safeRequest(healthUrl(new URL(config.qwenUrl)), { timeoutMs: 5000, maxBytes: 4096, allowPrivate: options.allowPrivateNetwork });
-      online = probe.status === 200;
-    } catch {
-      online = false;
-    }
+    const online = await voiceServerOnline(config.qwenUrl, { allowPrivate: options.allowPrivateNetwork });
     res.json({
       provider: 'qwen',
       configured: true,
@@ -570,7 +502,7 @@ export function createApp(options: AppOptions) {
     library,
     cache,
     authEnabled: auth.enabled,
-    voiceKitReady: kitReady,
+    voiceKitReady: voiceKit.ready,
     providerId: () => currentTts().provider?.id ?? null,
     close: () => library.close(),
   };

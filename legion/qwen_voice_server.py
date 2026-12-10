@@ -5,22 +5,33 @@
 # ///
 """Comprosody Lite voice server: your Qwen3-TTS voice clone, served from this computer.
 
-One command starts everything:
+One command starts everything. With a recording of your voice on this machine:
+
+    uv run qwen_voice_server.py --ref-audio my_voice.wav --funnel
+
+or, when the app holds the recording (its "voice kit"):
 
     uv run qwen_voice_server.py --app https://your-app.up.railway.app --key YOUR_KIT_KEY
 
 What it does, in order:
   1. Sets up a private Python environment with PyTorch (the GPU build when an
      NVIDIA card is present) and Qwen3-TTS. First run only; it is reused after.
-  2. Fetches your reference recording and its transcript from the app.
+  2. Gets the reference recording: a local file (a long one is cut to about
+     twelve seconds that start and end in a pause, and transcribed here), or
+     the app's copy. It is kept, so later runs need no reference arguments.
   3. Loads the model and builds the voice-clone prompt once.
-  4. Serves POST /tts on this machine and opens a Cloudflare quick tunnel to it.
-  5. Tells the app the tunnel's address, so the app starts reading in your voice.
+  4. Serves POST /tts on this machine and publishes it: at this machine's
+     fixed Tailscale address with --funnel, otherwise through a Cloudflare
+     quick tunnel whose address changes on every start.
+  5. Tells the app the address when it has a voice kit; otherwise prints the
+     address and token to paste into the app's voice settings once.
 
-Leave the window open while you listen. Ctrl+C stops it.
+Leave the window open while you listen (Ctrl+C stops it), or add
+--install-service on Linux to keep it running in the background and after a
+restart.
 
-Everything it downloads lives in ~/.comprosody-voice (delete that folder to
-start over). The model itself goes to the usual Hugging Face cache.
+Everything it keeps lives in ~/.comprosody-voice (delete that folder to start
+over). The model itself goes to the usual Hugging Face cache.
 """
 from __future__ import annotations
 
@@ -32,6 +43,7 @@ import os
 import platform
 import re
 import secrets
+import shlex
 import shutil
 import stat
 import subprocess
@@ -47,7 +59,12 @@ HOME = Path(os.environ.get("COMPROSODY_VOICE_HOME") or Path.home() / ".comprosod
 VENV = HOME / "venv"
 ENV_MARKER = HOME / "env-ready-v1"
 PACKAGES = ["torch", "torchaudio", "qwen-tts==0.1.1", "soundfile", "numpy"]
-USER_AGENT = "comprosody-voice/1.0"
+USER_AGENT = "comprosody-voice/1.1"
+REF_AUDIO = HOME / "ref.wav"
+REF_TEXT = HOME / "ref.txt"
+TOKEN_FILE = HOME / "token"
+CONNECTION_FILE = HOME / "connection.txt"
+SERVICE = "comprosody-voice.service"
 
 
 def say(message: str) -> None:
@@ -57,6 +74,15 @@ def say(message: str) -> None:
 # --------------------------------------------------------------------------
 # Stage 1: build the environment, then re-run this file inside it.
 # --------------------------------------------------------------------------
+
+def existing_file(value: str) -> Path | None:
+    """The file a command-line value names, or None when it is plain text instead."""
+    try:
+        path = Path(value).expanduser()
+        return path if path.is_file() else None
+    except (OSError, ValueError):  # a long transcript is not a usable file name
+        return None
+
 
 def venv_python() -> Path:
     return VENV / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
@@ -90,6 +116,86 @@ def setup_environment() -> None:
     ENV_MARKER.write_text(time.strftime("%Y-%m-%d %H:%M:%S"))
 
 
+def service_unit(argv: list[str]) -> str:
+    """The systemd user unit that runs this server with the given arguments."""
+    args: list[str] = []
+    path_next = False
+    for arg in argv:
+        if arg == "--install-service":
+            continue
+        # The service starts in another folder, so file arguments become absolute.
+        if path_next and existing_file(arg):
+            arg = str(existing_file(arg).resolve())
+        path_next = arg in ("--ref-audio", "--ref-text", "--sample")
+        args.append(arg)
+    command = [str(venv_python()), str(HOME / "qwen_voice_server.py"), *args]
+    # systemd reads % and $ as its own markers.
+    exec_start = " ".join(shlex.quote(part).replace("%", "%%").replace("$", "$$") for part in command)
+    environment = {
+        "COMPROSODY_VOICE_STAGE": "serve",
+        "COMPROSODY_VOICE_SERVICE": "1",
+        "COMPROSODY_VOICE_HOME": str(HOME),
+        "PYTHONUNBUFFERED": "1",
+        "PYTHONUTF8": "1",
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+    }
+    lines = [
+        "[Unit]",
+        "Description=Comprosody voice server (Qwen3-TTS voice clone)",
+        "After=network-online.target",
+        "Wants=network-online.target",
+        "",
+        "[Service]",
+        *[f'Environment="{name}={value.replace("%", "%%")}"' for name, value in environment.items()],
+        f"WorkingDirectory={HOME}",
+        f"ExecStart={exec_start}",
+        "Restart=on-failure",
+        "RestartSec=15",
+        "",
+        "[Install]",
+        "WantedBy=default.target",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def install_service(argv: list[str]) -> int:
+    """Run the server as a background service that starts with the computer (Linux)."""
+    systemctl = shutil.which("systemctl")
+    if platform.system() != "Linux" or not systemctl:
+        sys.exit("[voice] --install-service needs Linux with systemd. Run without it and leave the window open.")
+    unit_path = Path.home() / ".config" / "systemd" / "user" / SERVICE
+    unit_path.parent.mkdir(parents=True, exist_ok=True)
+    unit_path.write_text(service_unit(argv), encoding="utf-8")
+    CONNECTION_FILE.unlink(missing_ok=True)
+    for command in (["daemon-reload"], ["enable", SERVICE], ["restart", SERVICE]):
+        result = subprocess.run([systemctl, "--user", *command], capture_output=True, text=True)
+        if result.returncode != 0:
+            sys.exit(f"[voice] systemctl --user {' '.join(command)} failed: {(result.stderr or result.stdout).strip()}")
+    # Without this the service would stop when you log out.
+    import getpass
+
+    linger = subprocess.run(["loginctl", "enable-linger", getpass.getuser()], capture_output=True, text=True) if shutil.which("loginctl") else None
+    if linger is None or linger.returncode != 0:
+        say("could not keep the service running after logout; run once: sudo loginctl enable-linger $USER")
+    say("the voice server is starting in the background (the first start downloads the model)")
+    deadline = time.time() + 30 * 60
+    while time.time() < deadline and not CONNECTION_FILE.exists():
+        state = subprocess.run([systemctl, "--user", "is-active", SERVICE], capture_output=True, text=True).stdout.strip()
+        if state == "failed":
+            log = subprocess.run(["journalctl", "--user", "-u", SERVICE, "-n", "25", "--no-pager", "-o", "cat"], capture_output=True, text=True).stdout
+            sys.exit(f"[voice] the service stopped while starting. Its last lines:\n{log}")
+        time.sleep(3)
+    if CONNECTION_FILE.exists():
+        print(CONNECTION_FILE.read_text(encoding="utf-8"), flush=True)
+    else:
+        say("still starting. Its address and token will be in " + str(CONNECTION_FILE))
+    say("it now runs in the background and starts with this computer.")
+    say(f"  follow it:  journalctl --user -u {SERVICE} -f")
+    say(f"  stop it:    systemctl --user disable --now {SERVICE}")
+    return 0
+
+
 def stage_one(argv: list[str]) -> int:
     setup_environment()
     # uv may have fetched this file to a temporary path; keep a stable copy.
@@ -97,6 +203,8 @@ def stage_one(argv: list[str]) -> int:
     source = Path(__file__).resolve()
     if source != stable.resolve():
         stable.write_bytes(source.read_bytes())
+    if "--install-service" in argv:
+        return install_service(argv)
     env = {**os.environ, "COMPROSODY_VOICE_STAGE": "serve", "PYTHONUNBUFFERED": "1", "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8:replace"}
     try:
         return subprocess.call([str(venv_python()), str(stable), *argv], env=env)
@@ -130,8 +238,7 @@ def http_json(url: str, *, method: str = "GET", body: dict | None = None, key: s
 
 def fetch_reference(app: str, key: str) -> tuple[Path, str]:
     """Download the reference recording and transcript from the app (cached)."""
-    audio_path = HOME / "ref.wav"
-    text_path = HOME / "ref.txt"
+    audio_path, text_path = REF_AUDIO, REF_TEXT
     for name, path in (("ref.wav", audio_path), ("ref.txt", text_path)):
         request = urllib.request.Request(
             f"{app}/api/voice-kit/{name}", headers={"Authorization": f"Bearer {key}", "User-Agent": USER_AGENT}
@@ -186,6 +293,82 @@ def split_text(text: str, limit: int = 280) -> list[tuple[int, int]]:
     return [(s, e) for s, e in pieces if text[s:e].strip()]
 
 
+def load_audio(path: Path):
+    """A recording as mono samples and its sample rate. Formats soundfile cannot read go through ffmpeg."""
+    import soundfile as sf
+
+    try:
+        audio, rate = sf.read(str(path), dtype="float32", always_2d=False)
+    except Exception:
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            sys.exit(f"[voice] could not read {path.name}. Give a WAV, FLAC or MP3 file, or install ffmpeg.")
+        converted = HOME / "ref_source.wav"
+        done = subprocess.run([ffmpeg, "-y", "-loglevel", "error", "-i", str(path), "-ac", "1", "-ar", "24000", str(converted)])
+        if done.returncode != 0:
+            sys.exit(f"[voice] ffmpeg could not read {path.name}.")
+        audio, rate = sf.read(str(converted), dtype="float32", always_2d=False)
+        converted.unlink(missing_ok=True)
+    if audio.ndim > 1:
+        audio = audio.mean(axis=1)
+    return audio, rate
+
+
+FRAME_SECONDS = 0.02
+
+
+def frame_levels(audio, rate: int) -> list[float]:
+    """Loudness of each 20 ms of the recording."""
+    import numpy as np
+
+    frame = int(rate * FRAME_SECONDS)
+    return [float(np.sqrt(np.mean(audio[i:i + frame] ** 2))) for i in range(0, len(audio) - frame, frame)]
+
+
+def pick_clip(levels: list[float], target: float = 12.0, shortest: float = 8.0, longest: float = 15.0) -> tuple[float, float] | None:
+    """Choose a stretch of a long recording to clone from, as (start, end) in seconds.
+
+    The clip has to start and end in a pause. Measured on this model: a clip
+    cut in the middle of a word makes the voice begin sentences with a stray
+    sound, and about twelve seconds copies the speaker more closely than six.
+    Returns None when the recording has no usable pair of pauses.
+    """
+    if not levels:
+        return None
+    loud = sorted(levels)[int(len(levels) * 0.95)]
+    floor = loud * 0.05
+    per_second = 1 / FRAME_SECONDS
+    # Pauses of at least a fifth of a second, as (first quiet frame, frame after the last).
+    pauses: list[tuple[int, int]] = []
+    run_start = None
+    for i, level in enumerate([*levels, loud]):
+        if level <= floor and run_start is None:
+            run_start = i
+        elif level > floor and run_start is not None:
+            if i - run_start >= 0.2 * per_second or run_start == 0:
+                pauses.append((run_start, i))
+            run_start = None
+    if not pauses or pauses[0][0] != 0:
+        pauses.insert(0, (0, 0))  # the recording may begin on a word; its start is still a boundary
+    best: tuple[float, float, float] | None = None
+    for a, (_, speech_from) in enumerate(pauses):
+        for quiet_from, quiet_to in pauses[a + 1:]:
+            seconds = (quiet_from - speech_from) / per_second
+            if seconds < shortest:
+                continue
+            if seconds > longest:
+                break
+            inside = levels[speech_from:quiet_from]
+            voiced = sum(1 for level in inside if level > floor) / max(len(inside), 1)
+            # Close to the target length, mostly speech, ending in a clear pause.
+            score = -abs(seconds - target) / target + voiced + min((quiet_to - quiet_from) / per_second, 0.6)
+            if best is None or score > best[0]:
+                best = (score, speech_from / per_second, quiet_from / per_second)
+    if best is None:
+        return None
+    return max(0.0, best[1] - 0.08), best[2] + 0.06
+
+
 def prepare_reference(path: Path) -> Path:
     """Trim silence from the end of the reference recording.
 
@@ -197,11 +380,9 @@ def prepare_reference(path: Path) -> Path:
     import numpy as np
     import soundfile as sf
 
-    audio, rate = sf.read(str(path), dtype="float32", always_2d=False)
-    if audio.ndim > 1:
-        audio = audio.mean(axis=1)
-    frame = int(rate * 0.02)
-    levels = [float(np.sqrt(np.mean(audio[i:i + frame] ** 2))) for i in range(0, len(audio) - frame, frame)]
+    audio, rate = load_audio(path)
+    frame = int(rate * FRAME_SECONDS)
+    levels = frame_levels(audio, rate)
     if not levels:
         return path
     floor = max(levels) * 0.03  # about 30 dB below the loudest moment
@@ -269,7 +450,7 @@ class Checker:
 class Voice:
     """The loaded model plus the voice-clone prompt built from the reference recording."""
 
-    def __init__(self, model_choice: str, ref_audio: Path, ref_text: str, temperature: float, verify: bool = True) -> None:
+    def __init__(self, model_choice: str, ref_audio: Path, ref_text: str, temperature: float, checker: Checker | None = None) -> None:
         import torch
 
         # Some model repos have no chat-template folder; transformers treats
@@ -327,16 +508,11 @@ class Voice:
         # a sentence that keeps picking up words from the recording.
         self.plain_prompt = self.tts.create_voice_clone_prompt(ref_audio=str(ref_audio), x_vector_only_mode=True)
         say(f"model ready in {time.time() - started:.0f}s")
-        self.checker: Checker | None = None
+        self.checker = checker
         self.redone = 0
         # Recent results by text. A tunnel gives up on a request after 100
         # seconds; when the app asks again, the finished audio is waiting.
         self.recent: dict[str, dict] = {}
-        if verify:
-            try:
-                self.checker = Checker(torch, self.device)
-            except Exception as error:
-                say(f"could not load the checker ({error!r}); continuing without it")
 
     def _generate(self, texts: list[str], prompt=None) -> tuple[list, int]:
         longest = max(len(t) for t in texts)
@@ -494,13 +670,25 @@ def make_handler(voice: Voice, token: str, batch: int):
             return secrets.compare_digest(given, f"Bearer {token}")
 
         def do_GET(self) -> None:
-            if self.path.split("?")[0] == "/health":
-                # No secrets here: the app uses this to show whether the server is up.
-                return self._json(200, {"ok": True, "model": voice.model_name, "device": voice.device})
-            self._json(404, {"error": "not found"})
+            # Every address answers with the server's status, so an app can
+            # test the connection whichever path it tries. No secrets here.
+            # A request that brings a token is told whether the token is right.
+            sent_token = "Authorization" in self.headers
+            if sent_token and not self._authorized():
+                return self._json(401, {"ok": False, "error": "bad token"})
+            self._json(200, {
+                "ok": True,
+                "status": "ok",
+                "authenticated": sent_token,
+                "model": voice.model_name,
+                "device": voice.device_label,
+                "backend": voice.device,
+                "voice": voice.voice_id,
+                "voices": [voice.voice_id],
+            })
 
         def do_POST(self) -> None:
-            if self.path.split("?")[0] != "/tts":
+            if self.path.split("?")[0].rstrip("/") not in ("/tts", ""):
                 return self._json(404, {"error": "not found"})
             if not self._authorized():
                 return self._json(401, {"error": "bad token"})
@@ -508,6 +696,7 @@ def make_handler(voice: Voice, token: str, batch: int):
                 raw = self._body(200_000)
                 if raw is None:
                     return self._json(413, {"error": "text too long"})
+                # This server has one voice, so the request's "voice" is not needed.
                 text = str(json.loads(raw).get("text", "")).strip()
             except Exception:
                 return self._json(400, {"error": "bad request"})
@@ -630,9 +819,138 @@ def register(app: str, key: str, url: str, token: str, voice: Voice) -> bool:
             status, body = 0, {"error": str(error)}
         if status == 200:
             return True
+        if status in (401, 403, 404):
+            # No voice kit in this app, or a wrong key: waiting will not change that.
+            say(f"the app has no voice kit for this key ({status}); enter the address in its settings instead")
+            return False
         say(f"the app did not accept the address yet ({status}: {body.get('error', '')}); retrying")
         time.sleep(4 + attempt * 4)
     return False
+
+
+def open_funnel(port: int) -> str:
+    """Publish the local server at this machine's fixed Tailscale address (Funnel)."""
+    tailscale = shutil.which("tailscale")
+    if not tailscale:
+        raise RuntimeError("Tailscale is not installed on this machine")
+    status = subprocess.run([tailscale, "status", "--json"], capture_output=True, text=True, timeout=30)
+    try:
+        name = str((json.loads(status.stdout).get("Self") or {}).get("DNSName") or "").rstrip(".")
+    except Exception:
+        name = ""
+    if not name:
+        raise RuntimeError("this machine is not signed in to Tailscale")
+    existing = subprocess.run([tailscale, "funnel", "status"], capture_output=True, text=True, timeout=30).stdout.strip()
+    if existing and "No serve config" not in existing and f"127.0.0.1:{port}" not in existing:
+        say("Tailscale was already publishing something from this machine; it is replaced by the voice server. Before:")
+        for line in existing.splitlines():
+            say(f"  {line}")
+    # --bg keeps the address published after this command returns. If Funnel
+    # is not allowed for this machine yet, Tailscale prints a link to allow it
+    # and waits, so its output is shown as it arrives.
+    process = subprocess.Popen(
+        [tailscale, "funnel", "--bg", "--yes", str(port)],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+    )
+    watchdog = threading.Timer(10 * 60, process.kill)
+    watchdog.daemon = True
+    watchdog.start()
+    lines: list[str] = []
+    assert process.stdout is not None
+    for line in process.stdout:
+        if line.strip():
+            lines.append(line.strip())
+            say(f"tailscale: {line.strip()}")
+    code = process.wait()
+    watchdog.cancel()
+    if code != 0:
+        hint = ""
+        if any("denied" in line.lower() or "sudo" in line.lower() for line in lines):
+            hint = " Run once: sudo tailscale set --operator=$USER"
+        raise RuntimeError(f"Tailscale Funnel did not start (exit {code}).{hint}")
+    return f"https://{name}"
+
+
+def access_token(given: str | None) -> str:
+    """The token the app must send. Kept between runs, so the app's saved setting stays valid."""
+    if not given and TOKEN_FILE.exists():
+        saved = TOKEN_FILE.read_text(encoding="utf-8").strip()
+        if saved:
+            return saved
+    token = given or secrets.token_urlsafe(24)
+    TOKEN_FILE.write_text(token, encoding="utf-8")
+    TOKEN_FILE.chmod(0o600)
+    return token
+
+
+def announce(url: str, token: str, lasting: bool, app: str = "") -> None:
+    """Say how the app reaches this server, and keep a copy for a server running in the background.
+
+    `app` is set when the app has already been told the address itself.
+    """
+    if app:
+        lines = [f"Connected. Open {app} and press play: it now reads in your voice."]
+    elif url:
+        lines = [
+            "In the app's voice settings choose the Qwen voice server and enter:",
+            f"  Server address: {url}/tts",
+            f"  Access token:   {token}",
+            "This address and token stay the same from now on." if lasting else "This address changes each time the server starts.",
+        ]
+    else:
+        lines = ["Serving on this machine only (no public address).", f"  Access token: {token}"]
+    CONNECTION_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    CONNECTION_FILE.chmod(0o600)
+    if os.environ.get("COMPROSODY_VOICE_SERVICE") and not app:
+        # A background service writes to the system log; keep the token out of it.
+        say(f"ready{f' at {url}/tts' if url else ''} (address and token are in {CONNECTION_FILE})")
+        return
+    for line in lines:
+        say(line)
+
+
+def local_reference(args: argparse.Namespace, hear) -> tuple[Path, str]:
+    """Take the reference from a file on this machine and keep it for later runs.
+
+    `hear` turns samples into text; it writes the transcript when none is given.
+    """
+    import soundfile as sf
+
+    source = existing_file(args.ref_audio)
+    if not source:
+        sys.exit(f"[voice] there is no file at {args.ref_audio}.")
+    audio, rate = load_audio(source)
+    seconds = len(audio) / rate
+    start, end = args.ref_start, args.ref_end
+    if start is None and end is None and seconds > 16:
+        chosen = pick_clip(frame_levels(audio, rate))
+        if chosen:
+            start, end = chosen
+            say(f"the recording is {seconds:.0f}s long; cloning from {start:.2f}s to {end:.2f}s, which starts and ends in a pause")
+        else:
+            start, end = 0.0, 15.0
+            say(f"the recording is {seconds:.0f}s long and has no clear pauses; cloning from its first 15s")
+    cut = start is not None or end is not None
+    if cut:
+        first = int(max(0.0, start or 0.0) * rate)
+        last = min(len(audio), int(end * rate)) if end is not None else len(audio)
+        audio = audio[first:last]
+    if len(audio) / rate < 3:
+        sys.exit("[voice] the reference needs at least three seconds of speech.")
+    given = (args.ref_text or "").strip()
+    if given and existing_file(given):
+        given = existing_file(given).read_text(encoding="utf-8").strip()
+    if given and cut and not (args.ref_start is not None or args.ref_end is not None):
+        sys.exit("[voice] --ref-text must match the clip. With a long recording give --ref-start and --ref-end too, or leave --ref-text out.")
+    if not given:
+        if hear is None:
+            sys.exit("[voice] give --ref-text (the words spoken in the recording); it cannot be written automatically here.")
+        given = hear(audio, rate)
+        say(f"transcript, as heard: “{given}”")
+        say("if a word is wrong, run again with --ref-text and the right words")
+    sf.write(str(REF_AUDIO), audio, rate, subtype="PCM_16")
+    REF_TEXT.write_text(given + "\n", encoding="utf-8")
+    return REF_AUDIO, given
 
 
 def stage_two(args: argparse.Namespace) -> int:
@@ -648,18 +966,31 @@ def stage_two(args: argparse.Namespace) -> int:
     for name in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
         os.environ.pop(name, None)
     app = (args.app or "").rstrip("/")
+    kit = bool(app and args.key)
+
+    import torch
+
+    # The listener checks each generated sentence, and writes the transcript
+    # of a local recording that comes without one.
+    checker: Checker | None = None
+    if not args.no_verify or (args.ref_audio and not args.ref_text):
+        try:
+            checker = Checker(torch, "cuda" if torch.cuda.is_available() else "cpu")
+        except Exception as error:
+            say(f"could not load the listener ({error!r}); continuing without it")
+
     if args.ref_audio:
-        ref_audio = Path(args.ref_audio).expanduser()
-        ref_text = (Path(args.ref_text).expanduser().read_text(encoding="utf-8") if args.ref_text and Path(args.ref_text).expanduser().exists() else args.ref_text or "").strip()
-        if not ref_audio.exists() or not ref_text:
-            sys.exit("[voice] --ref-audio needs an existing file and --ref-text its transcript (text or a file).")
-    else:
-        if not app or not args.key:
-            sys.exit("[voice] give --app and --key (or --ref-audio and --ref-text to use local files).")
+        ref_audio, ref_text = local_reference(args, checker.hear if checker else None)
+    elif kit:
         ref_audio, ref_text = fetch_reference(app, args.key)
+    elif REF_AUDIO.exists() and REF_TEXT.exists():
+        ref_audio, ref_text = REF_AUDIO, REF_TEXT.read_text(encoding="utf-8").strip()
+        say("using the reference recording kept from an earlier run")
+    else:
+        sys.exit("[voice] give --ref-audio (a recording of your voice on this machine), or --app and --key to fetch it from the app.")
     say(f"reference: {ref_audio.name}, transcript “{ref_text[:60]}…”")
 
-    voice = Voice(args.model, ref_audio, ref_text, args.temperature, verify=not args.no_verify)
+    voice = Voice(args.model, ref_audio, ref_text, args.temperature, checker=None if args.no_verify else checker)
     batch = args.batch or (3 if voice.device == "cuda" else 1)
 
     say("warming up")
@@ -670,27 +1001,42 @@ def stage_two(args: argparse.Namespace) -> int:
         Path(args.sample).write_bytes(body)
         say(f"wrote a sample to {args.sample} ({mime})")
 
-    token = args.token or secrets.token_urlsafe(24)
+    token = access_token(args.token)
     server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(voice, token, batch))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     say(f"listening on http://127.0.0.1:{args.port}")
 
-    if args.public_url or args.no_tunnel:
-        if args.public_url:
-            url = args.public_url.rstrip("/")
-            if app and args.key and not args.no_register and register(app, args.key, url, token, voice):
-                say(f"connected. Open {app} and press play: it now reads in your voice.")
-            else:
-                say(f"Server address: {url}/tts   Access token: {token}")
-        else:
-            say(f"no tunnel requested. Token: {token}")
-        say("leave this window open while you listen. Ctrl+C stops the server.")
+    def connect(url: str, lasting: bool) -> None:
+        """Hand the public address to the app, or say how to enter it there."""
+        told = kit and not args.no_register and register(app, args.key, url, token, voice)
+        announce(url, token, lasting, app if told else "")
+
+    def wait_forever() -> int:
+        say("leave this running while you listen. Ctrl+C stops the server.")
         try:
             while True:
                 time.sleep(3600)
         except KeyboardInterrupt:
             say("stopping")
             return 0
+
+    if args.no_tunnel:
+        announce("", token, lasting=True)
+        return wait_forever()
+    if args.public_url:
+        connect(args.public_url.rstrip("/"), lasting=True)
+        return wait_forever()
+    if args.funnel:
+        try:
+            url = open_funnel(args.port)
+        except Exception as error:
+            say(f"{error}. Using a temporary Cloudflare address instead.")
+        else:
+            if not wait_until_public(url, seconds=60):
+                say("the Tailscale address does not answer from here yet; it can take a minute the first time")
+            connect(url, lasting=True)
+            say("to stop publishing it later: tailscale funnel --https=443 off")
+            return wait_forever()
 
     tunnel = None
     try:
@@ -706,16 +1052,8 @@ def stage_two(args: argparse.Namespace) -> int:
                 say("the tunnel address is not answering; restarting it")
                 tunnel.terminate()
                 continue
-            if app and args.key and not args.no_register:
-                if register(app, args.key, url, token, voice):
-                    say(f"connected. Open {app} and press play: it now reads in your voice.")
-                else:
-                    say("could not register with the app. In its Settings choose “My Qwen voice server” and enter:")
-                    say(f"  Server address: {url}/tts")
-                    say(f"  Access token:   {token}")
-            else:
-                say(f"Server address: {url}/tts   Access token: {token}")
-            say("leave this window open while you listen. Ctrl+C stops the server.")
+            connect(url, lasting=False)
+            say("leave this running while you listen. Ctrl+C stops the server.")
             while tunnel.poll() is None:
                 time.sleep(2)
             say("the tunnel dropped; opening a new one")
@@ -736,14 +1074,18 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--temperature", type=float, default=0.7)
     parser.add_argument("--batch", type=int, default=0, help="pieces generated together (default: 3 on a GPU, 1 otherwise)")
-    parser.add_argument("--ref-audio", help="use a local reference recording instead of the app's")
-    parser.add_argument("--ref-text", help="its transcript, as text or a file path")
-    parser.add_argument("--token", help="fixed access token (default: a new random one each run)")
+    parser.add_argument("--ref-audio", help="a recording of your voice on this machine, instead of the app's")
+    parser.add_argument("--ref-text", help="the words spoken in it, as text or a file path (default: written by listening to it)")
+    parser.add_argument("--ref-start", type=float, help="use the recording from this second")
+    parser.add_argument("--ref-end", type=float, help="use the recording up to this second")
+    parser.add_argument("--token", help="access token to use (default: one made on the first run and kept)")
     parser.add_argument("--sample", help="also write the warm-up sentence to this file")
     parser.add_argument("--no-verify", action="store_true", help="skip listening to each sentence and redoing glitches")
-    parser.add_argument("--public-url", help="this server's own public https address; skips the Cloudflare tunnel")
+    parser.add_argument("--funnel", action="store_true", help="publish at this machine's fixed Tailscale address (Tailscale Funnel)")
+    parser.add_argument("--public-url", help="this server's own public https address; skips the tunnel")
     parser.add_argument("--no-tunnel", action="store_true", help="serve on this machine only")
     parser.add_argument("--no-register", action="store_true", help="do not tell the app the address")
+    parser.add_argument("--install-service", action="store_true", help="Linux: run in the background and start with the computer")
     return parser.parse_args(argv)
 
 

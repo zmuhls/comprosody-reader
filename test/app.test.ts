@@ -5,6 +5,7 @@ import { readdir, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { boot, GOOD_KEY, makeEpub, makePdf, webServer, type Booted } from './helpers.ts';
+import { createVoiceKit, healthUrl, type VoiceServerConnection } from '../server/voiceKit.ts';
 
 interface Imported { status: number; title?: string; text?: string; error?: string }
 
@@ -627,4 +628,62 @@ test('the status endpoint answers for either provider', async () => {
   } finally {
     await app.close();
   }
+});
+
+test('the voice kit works on its own inside another app, which decides what a connection means', async () => {
+  const { default: express } = await import('express');
+  const dir = await kitDir();
+  const voice = await fakeVoiceServer();
+  const connections: VoiceServerConnection[] = [];
+  const host = express();
+  const kit = createVoiceKit({
+    key: 'kit_key_12345678',
+    dir,
+    clientOf: () => 'one-caller',
+    now: () => Date.parse('2026-01-02T03:04:05Z'),
+    allowPrivateNetwork: true,
+    connect: (connection) => connections.push(connection),
+  });
+  assert.equal(kit.ready, true);
+  host.use('/api/voice-kit', kit.router);
+  // The host's own sign-in wall comes after the kit, as in an app with accounts.
+  host.use('/api', (_req, res) => void res.status(401).json({ error: 'Sign in first' }));
+  host.use((err: { status?: number; message: string }, _req: unknown, res: { status: (n: number) => { json: (b: unknown) => void } }, _next: unknown) => {
+    res.status(err.status ?? 500).json({ error: err.message });
+  });
+  const server = await webServer(host);
+  const headers = { authorization: 'Bearer kit_key_12345678', 'content-type': 'application/json' };
+  try {
+    assert.equal((await fetch(`${server.url}/api/docs`)).status, 401);
+    assert.equal((await fetch(`${server.url}/api/voice-kit/ref.txt`)).status, 401);
+    assert.equal(await (await fetch(`${server.url}/api/voice-kit/ref.txt`, { headers })).text(), 'The words spoken in the recording.');
+
+    const refused = await fetch(`${server.url}/api/voice-kit/register`, { method: 'POST', headers, body: JSON.stringify({ url: 'http://127.0.0.1:9/tts', token: 'tok_abcdefgh' }) });
+    assert.equal(refused.status, 502);
+    assert.equal(connections.length, 0);
+
+    const ok = await fetch(`${server.url}/api/voice-kit/register`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ url: `${voice.url}/tts`, token: 'tok_abcdefgh', model: 'Qwen3-TTS-12Hz-1.7B-Base', device: 'RTX <script>', voice: 'my-voice-1a2b3c4d' }),
+    });
+    assert.equal(ok.status, 200);
+    assert.deepEqual(connections, [{
+      url: `${voice.url}/tts`,
+      token: 'tok_abcdefgh',
+      voice: 'my-voice-1a2b3c4d',
+      model: 'Qwen3-TTS-12Hz-1.7B-Base',
+      device: 'RTX script',
+      connectedAt: '2026-01-02T03:04:05.000Z',
+    }]);
+  } finally {
+    await server.close();
+    await voice.close();
+  }
+});
+
+test('the status address sits beside the speech address, whatever its path', () => {
+  assert.equal(healthUrl(new URL('https://box.example.ts.net/tts')).toString(), 'https://box.example.ts.net/health');
+  assert.equal(healthUrl(new URL('https://box.example.ts.net/voice/tts/?x=1')).toString(), 'https://box.example.ts.net/voice/health');
+  assert.equal(healthUrl(new URL('https://box.example.ts.net/')).toString(), 'https://box.example.ts.net/health');
 });
