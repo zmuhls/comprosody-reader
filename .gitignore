@@ -5,3 +5,4 @@ data
 # The owner's voice recording: deployed with the app, never committed.
 voice/*
 !voice/README.md
+__pycache__/
