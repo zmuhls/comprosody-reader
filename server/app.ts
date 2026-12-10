@@ -1,5 +1,5 @@
-import { createHash } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { existsSync, mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import compression from 'compression';
 import express, { type NextFunction, type Request, type Response } from 'express';
@@ -9,6 +9,7 @@ import { chunkText, type Chunk } from './chunk.ts';
 import { MAX_DOCS, openLibrary } from './db.ts';
 import { capText, cleanText, ExtractError, extractEpub, extractFromUrl, extractPdf, extractTextFile, unwrapHardWrapped } from './extract.ts';
 import { createRateLimiter, createSemaphore } from './limits.ts';
+import { safeRequest } from './net.ts';
 import { providerFromConfig, resolveConfig, type VoiceConfig } from './tts/index.ts';
 import { TtsError, type TtsProvider, type Voice } from './tts/types.ts';
 
@@ -26,6 +27,8 @@ export interface AppOptions {
   sleep?: (ms: number) => Promise<void>;
   /** Tests only: lets imports and the Qwen provider reach loopback addresses. */
   allowPrivateNetwork?: boolean;
+  /** Folder holding ref.wav and ref.txt for the voice kit. Defaults to ./voice. */
+  voiceKitDir?: string;
 }
 
 const CSP = [
@@ -42,6 +45,16 @@ const CSP = [
 ].join('; ');
 
 const SECRET_RE = /^[\x21-\x7e]{8,256}$/u; // printable, no spaces
+// A home GPU answers sooner on short passages, so a self-hosted voice gets smaller ones.
+const PASSAGE_CHARS = { elevenlabs: 1800, qwen: 700 } as const;
+
+/** The voice server's status address, next to its speech address. */
+function healthUrl(speechUrl: URL): URL {
+  const health = new URL(speechUrl);
+  health.pathname = health.pathname.replace(/\/tts\/?$/u, '') + '/health';
+  health.search = '';
+  return health;
+}
 
 function intFrom(env: NodeJS.ProcessEnv, name: string, fallback: number): number {
   const raw = env[name];
@@ -65,7 +78,13 @@ export function createApp(options: AppOptions) {
 
   /** Characters of new synthesis allowed per UTC day. 0 means no limit. */
   const dailyCharLimit = intFrom(env, 'DAILY_CHAR_LIMIT', 0);
-  const synthesisSlots = createSemaphore(Math.max(1, intFrom(env, 'TTS_CONCURRENCY', 2)));
+  // A cloud provider takes a couple of requests at once. A home voice server
+  // makes one passage at a time, and its tunnel drops any request left
+  // waiting past 100 seconds, so those are sent strictly one by one.
+  const synthesisSlots = {
+    elevenlabs: createSemaphore(Math.max(1, intFrom(env, 'TTS_CONCURRENCY', 2))),
+    qwen: createSemaphore(1),
+  };
   // Per-address ceilings. They sit far above one person's use and exist to
   // stop a runaway client or a stranger from burning credit or disk.
   const importLimiter = createRateLimiter(60, 60 * 60_000, now);
@@ -96,19 +115,22 @@ export function createApp(options: AppOptions) {
   }
   function missingProviderError(): TtsError {
     return voiceConfig().provider === 'qwen'
-      ? new TtsError(503, 'Add your Qwen server address in Settings first')
+      ? new TtsError(503, 'Your voice server is not connected yet. Start it, then try again.')
       : new TtsError(503, 'Add your ElevenLabs key in Settings first');
   }
 
   // ---------- Chunk lists, remembered per document ----------
 
   const chunkMemo = new Map<string, Chunk[]>();
+  /** The document's passages at the size that suits the current voice provider. */
   function chunksFor(doc: { id: string; text: string }): Chunk[] {
-    let chunks = chunkMemo.get(doc.id);
+    const size = PASSAGE_CHARS[voiceConfig().provider];
+    const key = `${doc.id}:${size}`;
+    let chunks = chunkMemo.get(key);
     if (!chunks) {
-      chunks = chunkText(doc.text);
+      chunks = chunkText(doc.text, size);
       if (chunkMemo.size >= 32) chunkMemo.delete(chunkMemo.keys().next().value as string);
-      chunkMemo.set(doc.id, chunks);
+      chunkMemo.set(key, chunks);
     }
     return chunks;
   }
@@ -155,6 +177,82 @@ export function createApp(options: AppOptions) {
   app.post('/api/login', express.json({ limit: '10kb' }), (req, res) => auth.login(req, res));
   app.post('/api/logout', (req, res) => auth.logout(req, res));
   app.get('/api/session', (req, res) => auth.status(req, res));
+
+  // ---------- Voice kit ----------
+  // Lets the owner's own machine (legion/qwen_voice_server.py) fetch the
+  // reference recording and announce its address. It is gated by its own key,
+  // VOICE_KIT_KEY, not by the sign-in password, and is absent without one.
+
+  const kitKey = env.VOICE_KIT_KEY?.trim();
+  const kitDir = resolve(options.voiceKitDir ?? env.VOICE_KIT_DIR ?? 'voice');
+  const kitFiles = { 'ref.wav': 'audio/wav', 'ref.txt': 'text/plain; charset=utf-8' } as const;
+  const kitReady = Boolean(kitKey) && Object.keys(kitFiles).every((name) => existsSync(join(kitDir, name)));
+  const kitLimiter = createRateLimiter(40, 10 * 60_000, now);
+
+  function kitAuthorized(req: Request, res: Response): boolean {
+    if (!kitReady || !kitKey) {
+      res.status(404).json({ error: 'Not found' });
+      return false;
+    }
+    const wait = kitLimiter.hit(clientOf(req));
+    if (wait) {
+      res.setHeader('Retry-After', String(wait));
+      res.status(429).json({ error: 'Too many requests' });
+      return false;
+    }
+    const given = Buffer.from(req.get('authorization') ?? '');
+    const expected = Buffer.from(`Bearer ${kitKey}`);
+    if (given.length !== expected.length || !timingSafeEqual(given, expected)) {
+      res.status(401).json({ error: 'Wrong voice kit key' });
+      return false;
+    }
+    return true;
+  }
+
+  app.get('/api/voice-kit/:file', (req, res) => {
+    if (!kitAuthorized(req, res)) return;
+    const name = req.params.file as keyof typeof kitFiles;
+    if (!Object.hasOwn(kitFiles, name)) return void res.status(404).json({ error: 'Not found' });
+    res.type(kitFiles[name]).sendFile(join(kitDir, name));
+  });
+
+  app.post('/api/voice-kit/register', express.json({ limit: '10kb' }), async (req, res) => {
+    if (!kitAuthorized(req, res)) return;
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const text = (v: unknown, max: number) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
+    const token = text(body.token, 256);
+    let url: URL;
+    try {
+      url = new URL(text(body.url, 500));
+    } catch {
+      throw new TtsError(400, 'That is not a valid address');
+    }
+    if (url.protocol !== 'https:' && !options.allowPrivateNetwork) throw new TtsError(400, 'The address must start with https://');
+    if (!SECRET_RE.test(token)) throw new TtsError(400, 'The access token is missing or malformed');
+
+    // Only switch the app over once the address really answers from here.
+    let reachable = false;
+    try {
+      const probe = await safeRequest(healthUrl(url), { timeoutMs: 8000, maxBytes: 4096, allowPrivate: options.allowPrivateNetwork });
+      reachable = probe.status === 200;
+    } catch {
+      reachable = false;
+    }
+    if (!reachable) throw new TtsError(502, 'The app could not reach that address yet', true);
+
+    const clean = (v: unknown, max: number) => text(v, max).replace(/[^\w .()\-:/]/gu, '');
+    library.settings.setMany([
+      ['provider', 'qwen'],
+      ['qwenUrl', url.toString()],
+      ['qwenToken', token],
+      ['qwenVoiceId', clean(body.voice, 64) || 'my-voice'],
+      ['qwenModel', clean(body.model, 80) || null],
+      ['qwenDevice', clean(body.device, 80) || null],
+      ['qwenConnectedAt', new Date(now()).toISOString()],
+    ]);
+    log(`[voice-kit] voice server connected: ${clean(body.model, 80) || 'unknown model'} on ${clean(body.device, 80) || 'unknown device'}`);
+    res.json({ ok: true });
+  });
 
   const api = express.Router();
   api.use((req, res, next) => auth.require(req, res, next));
@@ -227,7 +325,7 @@ export function createApp(options: AppOptions) {
   });
 
   api.delete('/docs/:id', (req, res) => {
-    chunkMemo.delete(req.params.id);
+    for (const key of chunkMemo.keys()) if (key.startsWith(`${req.params.id}:`)) chunkMemo.delete(key);
     res.status(library.remove(req.params.id) ? 204 : 404).end();
   });
 
@@ -250,7 +348,36 @@ export function createApp(options: AppOptions) {
         url: config.qwenUrl ?? '',
         tokenSet: Boolean(config.qwenToken),
         voiceId: config.qwenVoiceId ?? '',
+        model: config.qwenModel ?? null,
+        device: library.settings.get('qwenDevice') ?? null,
+        connectedAt: library.settings.get('qwenConnectedAt') ?? null,
       },
+    });
+  });
+
+  /** Is the chosen voice ready to speak right now? */
+  api.get('/voice-status', async (req, res) => {
+    const config = voiceConfig();
+    // The Settings dialog asks about a provider before it is saved as the choice.
+    const asked = req.query.provider === 'qwen' || req.query.provider === 'elevenlabs' ? req.query.provider : config.provider;
+    if (asked !== 'qwen') {
+      return void res.json({ provider: 'elevenlabs', configured: Boolean(config.elevenlabsApiKey), online: Boolean(config.elevenlabsApiKey) });
+    }
+    if (!config.qwenUrl) return void res.json({ provider: 'qwen', configured: false, online: false });
+    let online = false;
+    try {
+      const probe = await safeRequest(healthUrl(new URL(config.qwenUrl)), { timeoutMs: 5000, maxBytes: 4096, allowPrivate: options.allowPrivateNetwork });
+      online = probe.status === 200;
+    } catch {
+      online = false;
+    }
+    res.json({
+      provider: 'qwen',
+      configured: true,
+      online,
+      model: config.qwenModel ?? null,
+      device: library.settings.get('qwenDevice') ?? null,
+      connectedAt: library.settings.get('qwenConnectedAt') ?? null,
     });
   });
 
@@ -364,7 +491,8 @@ export function createApp(options: AppOptions) {
       throw new TtsError(429, "Today's voice limit is reached. Passages already heard still play.");
     }
 
-    const job = synthesisSlots(() => provider.synthesize(text, voiceId))
+    const slots = provider.id === 'qwen' ? synthesisSlots.qwen : synthesisSlots.elevenlabs;
+    const job = slots(() => provider.synthesize(text, voiceId))
       .then((result) => {
         library.usage.add(today(), text.length);
         return cache.put(key, result);
@@ -385,6 +513,11 @@ export function createApp(options: AppOptions) {
     const index = Number(req.body?.chunk);
     const chunk = Number.isInteger(index) ? chunksFor(doc)[index] : undefined;
     if (!chunk) return void res.status(400).json({ error: 'No such passage' });
+    // Passage sizes depend on the voice provider. A page opened before the
+    // provider changed holds the old list; tell it to load the new one.
+    if (typeof req.body?.start === 'number' && req.body.start !== chunk.start) {
+      return void res.status(409).json({ error: 'The voice changed. Reloading the text.' });
+    }
     const { provider } = currentTts();
     if (!provider) throw missingProviderError();
     const requested = typeof req.body?.voiceId === 'string' ? req.body.voiceId.trim().slice(0, 128) : '';
@@ -437,6 +570,7 @@ export function createApp(options: AppOptions) {
     library,
     cache,
     authEnabled: auth.enabled,
+    voiceKitReady: kitReady,
     providerId: () => currentTts().provider?.id ?? null,
     close: () => library.close(),
   };

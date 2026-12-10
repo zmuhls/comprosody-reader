@@ -124,3 +124,11 @@ button:disabled { opacity: .6; cursor: default; }
   .play.busy { animation: none; opacity: .7; }
   #progress-fill, .sidebar { transition: none; }
 }
+
+.status-line { font-weight: 600; }
+.status-line.ok { color: #1e7d3c; }
+.status-line.off { color: var(--error); }
+@media (prefers-color-scheme: dark) { .status-line.ok { color: #6fcf8f; } }
+.advanced { display: grid; gap: 6px; }
+.advanced summary { cursor: pointer; font-size: 13px; color: var(--muted); padding: 4px 0; }
+.advanced[open] { border-top: 1px solid var(--line); padding-top: 4px; }

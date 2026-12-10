@@ -14,6 +14,7 @@ export interface VoiceConfig {
   qwenUrl?: string;
   qwenToken?: string;
   qwenVoiceId?: string;
+  qwenModel?: string;
 }
 
 export const SETTING_ENV: Record<keyof VoiceConfig, string> = {
@@ -24,6 +25,7 @@ export const SETTING_ENV: Record<keyof VoiceConfig, string> = {
   qwenUrl: 'QWEN_TTS_URL',
   qwenToken: 'QWEN_TTS_TOKEN',
   qwenVoiceId: 'QWEN_VOICE_ID',
+  qwenModel: 'QWEN_MODEL',
 };
 
 export function resolveConfig(
@@ -39,6 +41,7 @@ export function resolveConfig(
     qwenUrl: pick('qwenUrl'),
     qwenToken: pick('qwenToken'),
     qwenVoiceId: pick('qwenVoiceId'),
+    qwenModel: pick('qwenModel'),
   };
 }
 
@@ -58,6 +61,7 @@ export function providerFromConfig(config: VoiceConfig, deps: ProviderDeps = {})
       url: config.qwenUrl,
       token: config.qwenToken,
       voiceId: config.qwenVoiceId,
+      model: config.qwenModel,
       sleep: deps.sleep,
       allowPrivate: deps.allowPrivateNetwork,
     });

@@ -44,7 +44,7 @@ npm test && npm run typecheck
 ## Voice settings in the app
 
 The ⚙ button opens Voice settings, where you paste an ElevenLabs API key or
-point the app at your Qwen voice server. A key is checked against ElevenLabs
+switch to your own Qwen voice server and see whether it is connected. A key is checked against ElevenLabs
 before it is saved, then stored in the server's database on the volume and
 never sent back to the browser (only its last four characters show). A value
 saved in the app overrides the matching environment variable, and it takes
@@ -63,7 +63,8 @@ Everything is optional.
 | `ELEVENLABS_VOICE_ID` | Default voice. Without it, your first cloned voice is used. |
 | `ELEVENLABS_MODEL` | Default `eleven_multilingual_v2`. |
 | `TTS_PROVIDER` | `elevenlabs` (default) or `qwen`. |
-| `QWEN_TTS_URL`, `QWEN_TTS_TOKEN`, `QWEN_VOICE_ID` | The self-hosted Qwen voice clone (see below). |
+| `QWEN_TTS_URL`, `QWEN_TTS_TOKEN`, `QWEN_VOICE_ID` | A Qwen voice server set by hand. Normally the server registers itself (see below). |
+| `VOICE_KIT_KEY` | Secret that lets your own computer fetch the voice recording and connect its voice server. Unset, the kit is off. |
 | `DAILY_CHAR_LIMIT` | Characters of new audio allowed per UTC day. `0` (default) means no limit. Replays never count. |
 | `AUDIO_CACHE_MAX_MB` | Disk budget for saved audio, default `2048`. The least recently played passages are removed first. |
 | `TTS_CONCURRENCY` | Passages synthesized at once, default `2`. Keep it at or below your ElevenLabs plan's limit. |
@@ -109,25 +110,61 @@ The repo includes a `Dockerfile`.
    deploy that fails to start never replaces a working one.
 4. Generate a public domain, open it, and paste your ElevenLabs key.
 
-## Switching to the Qwen voice clone
+## Your own Qwen voice
 
-In Settings choose "My Qwen voice server" (or set `TTS_PROVIDER=qwen`) and
-give the address of a server that runs the clone, such as Qwen3-TTS on a Mac
-Studio exposed through a Cloudflare Tunnel or Tailscale Funnel. The address
-must be a public `https://` one. The contract is small:
+The app can read in a Qwen3-TTS clone of your voice that runs on your own
+computer (a machine with an NVIDIA GPU is the comfortable choice). One command
+on that computer starts everything:
 
-```
-POST $QWEN_TTS_URL
-Authorization: Bearer $QWEN_TTS_TOKEN        (when set)
-{ "text": "...", "voice": "$QWEN_VOICE_ID" }
--> 200, audio/wav or audio/mpeg bytes
+```sh
+uv run https://raw.githubusercontent.com/zmuhls/comprosody-reader/comprosody-lite/legion/qwen_voice_server.py \
+  --app https://your-app.up.railway.app --key YOUR_VOICE_KIT_KEY
 ```
 
-Qwen returns no word timestamps, so highlighting with this provider is
-estimated from word lengths. It stays close within a passage but is looser
-than ElevenLabs' exact alignment. Passages are at most about 1,800 characters,
-so the drift resets often. Cached audio is keyed by provider, so switching
-never replays the wrong voice.
+`legion/qwen_voice_server.py` then:
+
+1. sets up its own Python environment with the right PyTorch build (first run only);
+2. fetches your reference recording and transcript from the app;
+3. loads Qwen3-TTS (1.7B on a GPU with 7 GB or more, otherwise 0.6B) and builds the voice once;
+4. opens a Cloudflare quick tunnel and tells the app its address.
+
+The app switches to "My Qwen voice server" by itself. Leave the window open
+while you listen; when the computer is off, the app says the voice server is
+not answering and passages already heard still play from saved audio.
+
+How it keeps the voice clean:
+
+- **Sentence by sentence.** Each passage is generated in short pieces, and the
+  server reports where each piece ends in the audio, so word highlighting is
+  never more than a sentence or two from exact.
+- **It listens to itself.** A small speech recognizer transcribes every piece.
+  A piece with stray words at its start or end, missing words, or far too much
+  audio for its text is generated again; a last attempt uses the voice
+  identity alone, which cannot echo the reference recording.
+- **Runaway limit.** Every generation is capped in length for its text.
+
+Setting it up on the app side:
+
+1. Put `ref.wav` (6 to 15 seconds of clean speech that ends right at its last
+   word, with no silence added) and `ref.txt` (its exact words) in `voice/`.
+   They are ignored by git. Deploy with `railway up --no-gitignore` so they
+   travel with the app (`.railwayignore` lists what to leave behind).
+2. Set `VOICE_KIT_KEY` to a long random value. The kit endpoints
+   (`/api/voice-kit/...`) answer only to that key and do not exist without it.
+
+The speech contract is small, so any server can stand in:
+
+```
+POST <address>
+Authorization: Bearer <token>              (when set)
+{ "text": "...", "voice": "..." }
+-> 200, audio/mpeg or audio/wav bytes
+-> optional header  X-Segments: [[endOffsetInText, seconds], ...]
+```
+
+Without `X-Segments`, highlighting is estimated across the whole passage.
+Passages are about 700 characters for this provider (1,800 for ElevenLabs), so
+a home GPU starts speaking sooner.
 
 ## Limits
 

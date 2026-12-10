@@ -116,7 +116,12 @@ export function safeRequest(url: URL, options: SafeRequestOptions = {}): Promise
         agent: false,
         lookup: allowPrivate ? undefined : guardedLookup,
         signal: options.signal,
-        headers: { 'Accept-Encoding': 'gzip, deflate, br', ...options.headers },
+        headers: {
+          'Accept-Encoding': 'gzip, deflate, br',
+          // State the length, so simple servers need not handle chunked bodies.
+          ...(options.body !== undefined ? { 'Content-Length': String(Buffer.byteLength(options.body)) } : {}),
+          ...options.headers,
+        },
       },
       (res) => {
         const status = res.statusCode ?? 0;

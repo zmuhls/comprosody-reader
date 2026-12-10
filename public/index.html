@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Comprosody Lite</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%232f5bea'/><path d='M10 9v14l12-7z' fill='white'/></svg>">
-  <link rel="stylesheet" href="/styles.css?v=5">
+  <link rel="stylesheet" href="/styles.css?v=6">
 </head>
 <body>
   <div id="login" class="login" hidden>
@@ -111,13 +111,19 @@
         <p class="muted small-print">Create one at elevenlabs.io under Developers → API keys. It needs text-to-speech and voices (read) access. The key stays on your server and is never shown again.</p>
       </section>
       <section data-prov="qwen" hidden>
-        <label for="qwen-url">Server address</label>
-        <input id="qwen-url" type="url" placeholder="https://your-tunnel.example.com/tts">
-        <label for="qwen-token">Access token (optional)</label>
-        <input id="qwen-token" type="password" placeholder="Leave blank to keep the saved token">
-        <p class="muted small-print"><span id="qwen-token-state"></span></p>
-        <label for="qwen-voice">Voice name</label>
-        <input id="qwen-voice" placeholder="default">
+        <p id="qwen-status" class="small-print status-line" role="status"></p>
+        <p class="muted small-print">Your Qwen voice runs on your own computer. Start the voice server there and it connects to this app by itself. Leave its window open while you listen.</p>
+        <div><button type="button" id="qwen-check" class="small">Check again</button></div>
+        <details class="advanced">
+          <summary>Connect by hand</summary>
+          <label for="qwen-url">Server address</label>
+          <input id="qwen-url" type="url" placeholder="https://your-tunnel.example.com/tts">
+          <label for="qwen-token">Access token (optional)</label>
+          <input id="qwen-token" type="password" placeholder="Leave blank to keep the saved token">
+          <p class="muted small-print"><span id="qwen-token-state"></span></p>
+          <label for="qwen-voice">Voice name</label>
+          <input id="qwen-voice" placeholder="my-voice">
+        </details>
       </section>
       <p id="usage-line" class="muted small-print"></p>
       <p id="settings-error" class="error" role="alert"></p>
@@ -129,6 +135,6 @@
     </form>
   </dialog>
 
-  <script src="/app.js?v=4" type="module"></script>
+  <script src="/app.js?v=5" type="module"></script>
 </body>
 </html>

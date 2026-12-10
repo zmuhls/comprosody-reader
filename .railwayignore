@@ -1,0 +1,8 @@
+# What `railway up --no-gitignore` should leave behind. The voice recording in
+# voice/ is deliberately not listed: it is ignored by git but deployed.
+node_modules
+data
+.git
+.env
+test
+legion

@@ -487,3 +487,54 @@ test('the audio cache stores, serves, and evicts least-recently-used passages', 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+// ---------- Timing from a self-hosted voice server ----------
+
+test('piece boundaries from the voice server become per-word times', async () => {
+  const { wordsFromSegments } = await import('../server/tts/qwen.ts');
+  const text = 'First sentence here. Second one follows.\n\nThird.';
+  const first = text.indexOf('Second');
+  const second = text.indexOf('Third');
+  const words = wordsFromSegments(text, JSON.stringify([[first, 2.0], [second, 5.0], [text.length, 6.0]]))!;
+  assert.equal(words.length, 7);
+  assert.deepEqual(words.map((w) => text.slice(w.charStart, w.charEnd)), ['First', 'sentence', 'here.', 'Second', 'one', 'follows.', 'Third.']);
+  // Each piece's words stay inside that piece's stretch of the audio.
+  assert.equal(words[0]!.start, 0);
+  assert.ok(Math.abs(words[2]!.end - 2.0) < 1e-9);
+  assert.equal(words[3]!.start, 2.0);
+  assert.ok(Math.abs(words[5]!.end - 5.0) < 1e-9);
+  assert.equal(words[6]!.start, 5.0);
+  assert.ok(Math.abs(words[6]!.end - 6.0) < 1e-9);
+  for (let i = 1; i < words.length; i += 1) assert.ok(words[i]!.start >= words[i - 1]!.end - 1e-9);
+});
+
+test('unusable piece boundaries are refused, so timing falls back to an estimate', async () => {
+  const { wordsFromSegments } = await import('../server/tts/qwen.ts');
+  const text = 'One two three four.';
+  assert.equal(wordsFromSegments(text, undefined), null);
+  assert.equal(wordsFromSegments(text, 'not json'), null);
+  assert.equal(wordsFromSegments(text, '[]'), null);
+  assert.equal(wordsFromSegments(text, '[[8, 1.0]]'), null); // stops before the last words
+  assert.equal(wordsFromSegments(text, '[[8, 2.0], [19, 1.0]]'), null); // time runs backwards
+  assert.equal(wordsFromSegments(text, '[[8, "x"], [19, 1.0]]'), null);
+  assert.equal(wordsFromSegments(text, `[[${text.length}, 1.5]]`)!.length, 4);
+});
+
+test('a request with a body states its length', async () => {
+  let seen: { length?: string; encoding?: string; body: string } | undefined;
+  const web = await webServer((req, res) => {
+    let raw = '';
+    req.on('data', (c) => (raw += c));
+    req.on('end', () => {
+      seen = { length: req.headers['content-length'], encoding: req.headers['transfer-encoding'], body: raw };
+      res.writeHead(200).end('ok');
+    });
+  });
+  try {
+    const body = JSON.stringify({ text: 'café ✓' });
+    await safeRequest(new URL(web.url), { method: 'POST', body, allowPrivate: true });
+    assert.deepEqual(seen, { length: String(Buffer.byteLength(body)), encoding: undefined, body });
+  } finally {
+    await web.close();
+  }
+});

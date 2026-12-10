@@ -5,6 +5,9 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 COPY server ./server
 COPY public ./public
+# The voice kit: just a README in the repository; a deploy from the owner's
+# machine also carries the reference recording (see voice/README.md).
+COPY voice ./voice
 # Railway supplies PORT; mount a volume at /data to keep the library and audio cache.
 ENV NODE_ENV=production DATA_DIR=/data PORT=3000
 EXPOSE 3000

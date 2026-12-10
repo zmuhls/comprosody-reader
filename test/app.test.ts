@@ -491,3 +491,140 @@ test('data survives a restart on the same volume', async () => {
     await app.close().catch(() => {});
   }
 });
+
+// ---------- Voice kit: the owner's computer serving the Qwen voice ----------
+
+async function kitDir(): Promise<string> {
+  const { mkdtemp, writeFile } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const dir = await mkdtemp(join(tmpdir(), 'voice-kit-'));
+  await writeFile(join(dir, 'ref.wav'), Buffer.from('RIFF-reference-recording'));
+  await writeFile(join(dir, 'ref.txt'), 'The words spoken in the recording.');
+  return dir;
+}
+
+/** Stands in for legion/qwen_voice_server.py. */
+async function fakeVoiceServer() {
+  const calls: Array<{ text: string; auth?: string }> = [];
+  const server = await webServer((req, res) => {
+    if (req.url === '/health') return void res.writeHead(200, { 'content-type': 'application/json' }).end('{"ok":true}');
+    let raw = '';
+    req.on('data', (c) => (raw += c));
+    req.on('end', () => {
+      if (req.headers.authorization !== 'Bearer tok_abcdefgh') return void res.writeHead(401).end();
+      const { text } = JSON.parse(raw) as { text: string };
+      calls.push({ text, auth: req.headers.authorization });
+      // One piece per sentence, three seconds each.
+      const segments: Array<[number, number]> = [];
+      let seconds = 0;
+      for (const m of text.matchAll(/[^.!?]+[.!?]+\s*/gu)) segments.push([m.index + m[0].length, (seconds += 3)]);
+      res.writeHead(200, { 'content-type': 'audio/mpeg', 'x-segments': JSON.stringify(segments) }).end(Buffer.from('ID3-voice-server-audio'));
+    });
+  });
+  return { ...server, calls };
+}
+
+test('without a kit key, or without a recording, the voice kit does not exist', async () => {
+  const none = await boot();
+  const noFiles = await boot({ env: { VOICE_KIT_KEY: 'kit_key_12345678' }, voiceKitDir: join(import.meta.dirname, 'no-such-folder') });
+  try {
+    for (const app of [none, noFiles]) {
+      assert.equal((await app.call('/api/voice-kit/ref.wav', { headers: { authorization: 'Bearer kit_key_12345678' } })).status, 404);
+      assert.equal((await app.json('POST', '/api/voice-kit/register', { url: 'https://x.example/tts', token: 'tok_abcdefgh' }, { authorization: 'Bearer kit_key_12345678' })).status, 404);
+    }
+  } finally {
+    await none.close();
+    await noFiles.close();
+  }
+});
+
+test('the voice kit hands out the recording and connects a voice server, by key', async () => {
+  const dir = await kitDir();
+  const voice = await fakeVoiceServer();
+  // A sign-in password does not gate the kit; its own key does.
+  const app = await boot({ env: { VOICE_KIT_KEY: 'kit_key_12345678' }, voiceKitDir: dir, password: 'reader pw' });
+  const kit = { authorization: 'Bearer kit_key_12345678' };
+  try {
+    assert.equal((await app.call('/api/voice-kit/ref.wav')).status, 401);
+    assert.equal((await app.call('/api/voice-kit/ref.wav', { headers: { authorization: 'Bearer wrong_key_000000' } })).status, 401);
+    const wav = await app.call('/api/voice-kit/ref.wav', { headers: kit });
+    assert.equal(wav.status, 200);
+    assert.equal(wav.headers.get('content-type'), 'audio/wav');
+    assert.equal(Buffer.from(await wav.arrayBuffer()).toString(), 'RIFF-reference-recording');
+    assert.equal(await (await app.call('/api/voice-kit/ref.txt', { headers: kit })).text(), 'The words spoken in the recording.');
+    assert.equal((await app.call('/api/voice-kit/library.db', { headers: kit })).status, 404);
+
+    // Registration is refused until the address really answers.
+    assert.equal((await app.json('POST', '/api/voice-kit/register', { url: 'http://127.0.0.1:9/tts', token: 'tok_abcdefgh' }, kit)).status, 502);
+    assert.equal((await app.json('POST', '/api/voice-kit/register', { url: `${voice.url}/tts`, token: 'short' }, kit)).status, 400);
+    assert.equal((await app.json('POST', '/api/voice-kit/register', { url: 'not a url', token: 'tok_abcdefgh' }, kit)).status, 400);
+    assert.equal((await app.json('POST', '/api/voice-kit/register', { url: `${voice.url}/tts`, token: 'tok_abcdefgh' })).status, 401);
+    const ok = await app.json('POST', '/api/voice-kit/register', { url: `${voice.url}/tts`, token: 'tok_abcdefgh', model: 'Qwen3-TTS-12Hz-1.7B-Base', device: 'NVIDIA RTX 4070 (8 GB)', voice: 'zach-1a2b3c4d' }, kit);
+    assert.equal(ok.status, 200);
+    assert.ok(app.logs.some((l) => l.includes('voice server connected: Qwen3-TTS-12Hz-1.7B-Base')));
+
+    // The app now reads with that server.
+    await app.json('POST', '/api/login', { password: 'reader pw' });
+    const settings = (await (await app.call('/api/settings')).json()) as { provider: string; qwen: { url: string; model: string; device: string; tokenSet: boolean } };
+    assert.equal(settings.provider, 'qwen');
+    assert.equal(settings.qwen.model, 'Qwen3-TTS-12Hz-1.7B-Base');
+    assert.ok(!JSON.stringify(settings).includes('tok_abcdefgh'));
+    const voices = (await (await app.call('/api/voices')).json()) as { provider: string; defaultVoiceId: string };
+    assert.deepEqual([voices.provider, voices.defaultVoiceId], ['qwen', 'zach-1a2b3c4d']);
+    const status = (await (await app.call('/api/voice-status')).json()) as { online: boolean; configured: boolean; device: string };
+    assert.deepEqual([status.configured, status.online, status.device], [true, true, 'NVIDIA RTX 4070 (8 GB)']);
+
+    // Passages are shorter for a home GPU, and each word is timed within its sentence.
+    const id = await addDoc(app, Array.from({ length: 90 }, (_, i) => `Sentence number ${i + 1} is here to be read aloud by the voice.`).join(' '));
+    const { chunks } = (await (await app.call(`/api/docs/${id}`)).json()) as { chunks: Array<{ start: number; end: number }> };
+    assert.ok(chunks.length >= 5);
+    for (const c of chunks) assert.ok(c.end - c.start <= 700);
+    const res = await app.json('POST', `/api/docs/${id}/speech`, { chunk: 0, start: chunks[0]!.start });
+    assert.equal(res.status, 200);
+    const speech = (await res.json()) as { timing: string; audioUrl: string; words: Array<{ start: number; end: number }> };
+    assert.equal(speech.timing, 'exact');
+    assert.equal(speech.words[0]!.start, 0);
+    assert.ok(speech.words.at(-1)!.end > 20);
+    assert.match(speech.audioUrl, /\.mp3$/u);
+    assert.equal(voice.calls.length, 1);
+    assert.equal(voice.calls[0]!.auth, 'Bearer tok_abcdefgh');
+
+    // A page that still holds the old passage list is told to reload.
+    const stale = await app.json('POST', `/api/docs/${id}/speech`, { chunk: 1, start: 99999 });
+    assert.equal(stale.status, 409);
+    assert.equal((await app.json('POST', `/api/docs/${id}/speech`, { chunk: 1, start: chunks[1]!.start })).status, 200);
+
+    // A new tunnel address after a restart keeps the audio already made.
+    const again = await app.json('POST', '/api/voice-kit/register', { url: `${voice.url}/tts?restarted=1`, token: 'tok_abcdefgh', model: 'Qwen3-TTS-12Hz-1.7B-Base', voice: 'zach-1a2b3c4d' }, kit);
+    assert.equal(again.status, 200);
+    assert.equal((await app.json('POST', `/api/docs/${id}/speech`, { chunk: 0, start: chunks[0]!.start })).status, 200);
+    assert.equal(voice.calls.length, 2); // still only the two passages made above
+
+    // When the computer is off: a clear status, a retryable error, no crash.
+    await voice.close();
+    const down = (await (await app.call('/api/voice-status')).json()) as { online: boolean; configured: boolean };
+    assert.deepEqual([down.configured, down.online], [true, false]);
+    const failed = await app.json('POST', `/api/docs/${id}/speech`, { chunk: 2, start: chunks[2]!.start });
+    assert.equal(failed.status, 502);
+    const body = (await failed.json()) as { error: string; retryable: boolean };
+    assert.match(body.error, /not answering/u);
+    assert.equal(body.retryable, true);
+    // Passages already heard still play from the saved audio.
+    assert.equal((await app.json('POST', `/api/docs/${id}/speech`, { chunk: 0, start: chunks[0]!.start })).status, 200);
+  } finally {
+    await app.close();
+    await voice.close().catch(() => {});
+  }
+});
+
+test('the status endpoint answers for either provider', async () => {
+  const app = await boot();
+  try {
+    assert.deepEqual(await (await app.call('/api/voice-status')).json(), { provider: 'elevenlabs', configured: false, online: false });
+    assert.deepEqual(await (await app.call('/api/voice-status?provider=qwen')).json(), { provider: 'qwen', configured: false, online: false });
+    await saveKey(app);
+    assert.deepEqual(await (await app.call('/api/voice-status')).json(), { provider: 'elevenlabs', configured: true, online: true });
+  } finally {
+    await app.close();
+  }
+});

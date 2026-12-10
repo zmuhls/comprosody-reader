@@ -135,12 +135,13 @@ function showWelcome(message) {
   updateProgress(0);
 }
 
-/** Save the place in the open document and release its audio. */
+/** Save the place in the open document and release its audio. Resolves once the place is saved. */
 function leaveDoc() {
-  flushPosition();
+  const saved = flushPosition();
   stop();
   clearPrepared();
   current?.observer.disconnect();
+  return saved;
 }
 
 /** Split one very long paragraph into blocks at sentence ends, so no single block is huge. */
@@ -164,10 +165,11 @@ function blockRanges(text) {
 
 async function openDoc(id) {
   const my = ++openToken;
-  leaveDoc();
+  const saved = leaveDoc();
   setStatus('Opening…');
   let data;
   try {
+    await saved; // so reopening the same document comes back to the same place
     data = await api(`/docs/${id}`);
   } catch (err) {
     if (my !== openToken) return;
@@ -348,7 +350,11 @@ const count = (n) => Number(n).toLocaleString();
 function showProviderSection(provider) {
   document.querySelectorAll('[data-prov]').forEach((s) => { s.hidden = s.dataset.prov !== provider; });
 }
-providerRadios().forEach((r) => r.addEventListener('change', () => showProviderSection(r.value)));
+providerRadios().forEach((r) => r.addEventListener('change', () => {
+  showProviderSection(r.value);
+  $('settings-error').textContent = '';
+  if (r.value === 'qwen') showVoiceStatus();
+}));
 
 async function showUsage() {
   $('usage-line').textContent = '';
@@ -365,10 +371,38 @@ async function showUsage() {
   } catch { /* usage is a nicety */ }
 }
 
-async function openSettings(message = '') {
+/** Says whether the Qwen voice server on the owner's computer is answering. */
+async function showVoiceStatus() {
+  const el = $('qwen-status');
+  el.className = 'small-print status-line';
+  el.textContent = 'Checking your voice server…';
+  try {
+    const s = await api('/voice-status?provider=qwen');
+    if (s.online) {
+      el.classList.add('ok');
+      el.textContent = `Connected: ${s.model || 'Qwen3-TTS'}${s.device ? ` on ${s.device}` : ''}.`;
+    } else if (s.configured) {
+      el.classList.add('off');
+      el.textContent = 'Your voice server is not answering. Start it on your computer and leave its window open.';
+    } else {
+      el.textContent = 'Not connected yet. Start the voice server on your computer; it connects by itself.';
+    }
+  } catch (err) {
+    el.textContent = err.message;
+  }
+}
+$('qwen-check').addEventListener('click', async () => {
+  await showVoiceStatus();
+  // A server that came up since the dialog opened also changes what is saved.
+  settings = await api('/settings').catch(() => settings);
+  if (settings) $('qwen-url').value = settings.qwen.url;
+});
+
+async function openSettings(message = '', firstRun = false) {
   $('settings-error').textContent = message;
   try { settings = await api('/settings'); } catch (err) { $('settings-error').textContent = err.message; }
   if (settings) {
+    if (firstRun && settings.provider === 'elevenlabs') $('settings-error').textContent = 'Paste your ElevenLabs API key to start reading.';
     providerRadios().forEach((r) => { r.checked = r.value === settings.provider; });
     showProviderSection(settings.provider);
     const el = settings.elevenlabs;
@@ -386,6 +420,7 @@ async function openSettings(message = '') {
   $('sidebar').classList.remove('open');
   if (!$('settings-dialog').open) $('settings-dialog').showModal();
   if (settings && !settings.elevenlabs.keySet && settings.provider === 'elevenlabs') $('el-key').focus();
+  if (settings?.provider === 'qwen') showVoiceStatus();
   showUsage();
 }
 
@@ -643,7 +678,7 @@ let savedPosition = -1;
 function flushPosition(keepalive = false) {
   clearTimeout(saveTimer);
   saveTimer = 0;
-  if (!current || cursor === savedPosition) return;
+  if (!current || cursor === savedPosition) return Promise.resolve();
   savedPosition = cursor;
   current.doc.position = cursor;
   const entry = docs.find((d) => d.id === current.doc.id);
@@ -658,7 +693,7 @@ function flushPosition(keepalive = false) {
     }
   }
   // keepalive lets the request finish even while the page is closing.
-  fetch(`/api/docs/${current.doc.id}`, { ...json('PATCH', { position: cursor }), credentials: 'same-origin', keepalive }).catch(() => {});
+  return fetch(`/api/docs/${current.doc.id}`, { ...json('PATCH', { position: cursor }), credentials: 'same-origin', keepalive }).catch(() => {});
 }
 function savePosition() {
   if (!saveTimer) saveTimer = setTimeout(() => flushPosition(), 4000);
@@ -704,7 +739,7 @@ function prepare(index) {
     const voiceId = $('voice').value;
     const wanted = () => generation === prepGeneration;
     const promise = withRetry(async () => {
-      const speech = await api(`/docs/${docId}/speech`, json('POST', { chunk: index, voiceId }));
+      const speech = await api(`/docs/${docId}/speech`, json('POST', { chunk: index, start: current?.chunks[index]?.start, voiceId }));
       let res;
       try {
         res = await fetch(speech.audioUrl, { credentials: 'same-origin' });
@@ -773,7 +808,10 @@ function fail(err) {
   audio.pause();
   renderPlay();
   flushPosition();
-  if (err.status === 503) setStatus('No voice yet.', true, { label: 'Open settings', run: () => openSettings() });
+  if (err.status === 409 && current) {
+    // The voice provider changed under this page: its passages are out of date.
+    openDoc(current.doc.id).then(() => setStatus('The voice changed. Press play to continue.'));
+  } else if (err.status === 503) setStatus(err.message || 'No voice yet.', true, { label: 'Open settings', run: () => openSettings() });
   else if (err.status === 401) setStatus('');
   else setStatus(err.message || 'Playback stopped', true, { label: 'Try again', run: () => playFrom(cursor) });
 }
@@ -838,7 +876,13 @@ async function playFrom(pos) {
   setBusy(false);
   setStatus('');
   updateMediaSession();
-  if (index + 1 < current.chunks.length) prepare(index + 1).catch(() => {});
+  // Stay ahead of the listener: one passage for a cloud voice, two for a home GPU,
+  // whose passages are shorter and take longer to make.
+  if (index + 1 < current.chunks.length) {
+    prepare(index + 1)
+      .then(() => { if (voiceProvider === 'qwen' && my === token && index + 2 < current.chunks.length) return prepare(index + 2); })
+      .catch(() => {});
+  }
   requestAnimationFrame(() => loop(my));
 }
 
@@ -989,7 +1033,7 @@ async function start() {
     if (err.status !== 401) setStatus(err.message, true, { label: 'Try again', run: () => start() });
     return;
   }
-  if (hasVoice === false) openSettings('Paste your ElevenLabs API key to start reading.');
+  if (hasVoice === false) openSettings('', true);
   const last = store.get('lastDoc', '');
   if (last && docs.some((d) => d.id === last)) openDoc(last);
 }

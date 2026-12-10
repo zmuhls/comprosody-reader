@@ -15,7 +15,7 @@ try {
   process.exit(1);
 }
 
-const { app, close, authEnabled, providerId } = createApp({
+const { app, close, authEnabled, providerId, voiceKitReady } = createApp({
   dataDir: DATA_DIR,
   password: process.env.APP_PASSWORD?.trim() || undefined,
   production,
@@ -23,7 +23,7 @@ const { app, close, authEnabled, providerId } = createApp({
 });
 
 const server = app.listen(PORT, () => {
-  log(`comprosody-lite on :${PORT} (provider: ${providerId() ?? 'none'}, auth: ${authEnabled ? 'on' : 'off'})`);
+  log(`comprosody-lite on :${PORT} (provider: ${providerId() ?? 'none'}, auth: ${authEnabled ? 'on' : 'off'}, voice kit: ${voiceKitReady ? 'ready' : 'off'})`);
   if (!authEnabled) log('note: no APP_PASSWORD is set, so anyone with this address can use the app and its voice credit');
   if (production) void selfCheck();
 });
