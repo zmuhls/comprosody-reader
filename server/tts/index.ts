@@ -16,7 +16,7 @@ export interface VoiceConfig {
   qwenVoiceId?: string;
 }
 
-export const SETTING_ENV: Record<Exclude<keyof VoiceConfig, 'provider'> | 'provider', string> = {
+export const SETTING_ENV: Record<keyof VoiceConfig, string> = {
   provider: 'TTS_PROVIDER',
   elevenlabsApiKey: 'ELEVENLABS_API_KEY',
   elevenlabsVoiceId: 'ELEVENLABS_VOICE_ID',
@@ -42,16 +42,33 @@ export function resolveConfig(
   };
 }
 
+export interface ProviderDeps {
+  fetchImpl?: typeof globalThis.fetch;
+  sleep?: (ms: number) => Promise<void>;
+  log?: (line: string) => void;
+  /** Tests only: lets the Qwen provider reach loopback. */
+  allowPrivateNetwork?: boolean;
+}
+
 /** Returns null when the chosen provider is not configured yet. */
-export function providerFromConfig(config: VoiceConfig): TtsProvider | null {
+export function providerFromConfig(config: VoiceConfig, deps: ProviderDeps = {}): TtsProvider | null {
   if (config.provider === 'qwen') {
     if (!config.qwenUrl) return null;
-    return createQwenProvider({ url: config.qwenUrl, token: config.qwenToken, voiceId: config.qwenVoiceId });
+    return createQwenProvider({
+      url: config.qwenUrl,
+      token: config.qwenToken,
+      voiceId: config.qwenVoiceId,
+      sleep: deps.sleep,
+      allowPrivate: deps.allowPrivateNetwork,
+    });
   }
   if (!config.elevenlabsApiKey) return null;
   return createElevenLabsProvider({
     apiKey: config.elevenlabsApiKey,
     model: config.elevenlabsModel,
     voiceId: config.elevenlabsVoiceId,
+    fetchImpl: deps.fetchImpl,
+    sleep: deps.sleep,
+    log: deps.log,
   });
 }

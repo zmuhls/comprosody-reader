@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Comprosody Lite</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%232f5bea'/><path d='M10 9v14l12-7z' fill='white'/></svg>">
-  <link rel="stylesheet" href="/styles.css?v=3">
+  <link rel="stylesheet" href="/styles.css?v=5">
 </head>
 <body>
   <div id="login" class="login" hidden>
@@ -27,20 +27,23 @@
           <button id="new-btn" class="primary small">＋ Add</button>
         </div>
       </div>
+      <input id="doc-filter" class="doc-filter" type="search" placeholder="Search your library" aria-label="Search your library" hidden>
       <ul id="doc-list" class="doc-list" aria-label="Library"></ul>
-      <p id="empty-library" class="muted pad" hidden>Your library is empty. Add text, a link, or a PDF/EPUB.</p>
+      <p id="empty-library" class="muted pad" hidden>Your library is empty. Add text, a link, or a PDF/EPUB. You can also drop a file anywhere on this page.</p>
+      <p id="no-match" class="muted pad" hidden>No titles match.</p>
     </aside>
 
     <main class="main">
       <header class="topbar">
         <button id="menu-btn" class="icon" aria-label="Library">☰</button>
         <h2 id="doc-title" class="doc-title">Nothing open</h2>
+        <button id="rename-btn" class="icon" aria-label="Rename document" title="Rename" hidden>✎</button>
         <button id="delete-btn" class="icon" aria-label="Delete document" title="Delete" hidden>🗑</button>
       </header>
       <article id="reader" class="reader" aria-live="off">
         <div class="welcome">
           <p>Open something from your library, or add a new document.</p>
-          <p class="muted">Click any word to start reading from there. Space plays and pauses.</p>
+          <p class="muted">Click any word to start reading from there. Space plays and pauses; the arrow keys move by passage.</p>
         </div>
       </article>
     </main>
@@ -116,14 +119,16 @@
         <label for="qwen-voice">Voice name</label>
         <input id="qwen-voice" placeholder="default">
       </section>
+      <p id="usage-line" class="muted small-print"></p>
       <p id="settings-error" class="error" role="alert"></p>
       <div class="dialog-actions">
+        <button type="button" id="logout-btn" class="linkish push-left" hidden>Sign out</button>
         <button type="button" id="settings-cancel">Cancel</button>
         <button type="submit" id="settings-save" class="primary">Save</button>
       </div>
     </form>
   </dialog>
 
-  <script src="/app.js?v=2" type="module"></script>
+  <script src="/app.js?v=4" type="module"></script>
 </body>
 </html>

@@ -25,6 +25,13 @@ export interface Voice {
   category: string | null;
 }
 
+/** The provider's own quota for the current billing period, in characters. */
+export interface ProviderUsage {
+  used: number;
+  limit: number;
+  resetsAt: string | null;
+}
+
 export interface TtsProvider {
   readonly id: string;
   /** Identifies everything that changes the audio, for the cache key. */
@@ -32,12 +39,41 @@ export interface TtsProvider {
   defaultVoiceId(): string | undefined;
   listVoices(): Promise<Voice[]>;
   synthesize(text: string, voiceId: string, signal?: AbortSignal): Promise<SynthesisResult>;
+  usage?(): Promise<ProviderUsage | null>;
 }
 
 export class TtsError extends Error {
-  constructor(readonly status: number, message: string) {
+  readonly status: number;
+  /** True when the same request may succeed if sent again. */
+  readonly retryable: boolean;
+  /** A wait the provider asked for, when it named one. */
+  retryAfterMs?: number;
+
+  constructor(status: number, message: string, retryable = false) {
     super(message);
     this.name = 'TtsError';
+    this.status = status;
+    this.retryable = retryable;
+  }
+}
+
+const sleepFor = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** Re-run a provider call that failed in a way worth retrying, with backoff. */
+export async function withRetry<T>(
+  task: (attempt: number) => Promise<T>,
+  options: { retries: number; baseMs?: number; sleep?: (ms: number) => Promise<void>; signal?: AbortSignal },
+): Promise<T> {
+  const { retries, baseMs = 700, sleep = sleepFor } = options;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await task(attempt);
+    } catch (error) {
+      const retryable = error instanceof TtsError && error.retryable;
+      if (!retryable || attempt >= retries || options.signal?.aborted) throw error;
+      const backoff = baseMs * 2 ** attempt + Math.random() * 250;
+      await sleep(Math.min(error.retryAfterMs ?? backoff, 8000));
+    }
   }
 }
 
@@ -51,7 +87,7 @@ export function wordSpans(text: string): Array<{ charStart: number; charEnd: num
 }
 
 /**
- * Timing for providers that return audio without alignment: each word gets a
+ * Timing for audio that arrives without usable alignment: each word gets a
  * share of the clip proportional to its length plus a fixed pause weight.
  */
 export function estimateWordTiming(text: string): SpokenWord[] {
